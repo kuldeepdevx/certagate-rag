@@ -1,0 +1,64 @@
+﻿project:
+  name: "CertaGate-RAG"
+  seed: 42
+  seeds: [42, 123, 456]
+
+models:
+  generator_id: "Qwen/Qwen2.5-7B-Instruct"
+  load_in_4bit: true
+  max_new_tokens: 512
+  do_sample: true
+  temperature: 0.2
+  top_p: 0.9
+  embedder_id: "BAAI/bge-base-en-v1.5"
+  reranker_id: "BAAI/bge-reranker-base"
+  reranker_max_length: 512
+  nli_id: "cross-encoder/nli-deberta-v3-base"
+  nli_batch_size: 16
+
+retrieval:
+  chunk_size: 256
+  chunk_overlap: 32
+  top_n_candidates: 20
+  top_k: 5
+  rerank_margin_threshold: 0.08
+  alpha_slope: 2.0
+  alpha_bias: -0.5
+
+gates:
+  coverage_threshold: 0.55
+  local_conflict_threshold: 0.70
+  temporal_cues:
+    - "latest"
+    - "current"
+    - "currently"
+    - "today"
+    - "recent"
+    - "recently"
+    - "now"
+    - "2025"
+    - "2026"
+
+web_filter:
+  max_web_results: 5
+  cache_db_path: "data/cache/web_cache.db"
+  min_credibility: 0.45
+  high_credibility: 0.70
+  supersession_contradict_threshold: 0.70
+  corroboration_min_sources: 2
+  weights:
+    authority: 0.50
+    date_presence: 0.25
+    text_density: 0.25
+
+verification:
+  faithfulness_threshold: 0.55
+  contradict_threshold: 0.65
+  disagreement_entropy_max: 0.85
+  max_repair_attempts: 1
+
+evaluation:
+  val_calibration_samples: 100
+  checkpoint_every: 50
+  bootstrap_samples: 1000
+  results_dir: "results"

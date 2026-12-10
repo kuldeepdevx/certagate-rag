@@ -19,11 +19,15 @@ class RAGSample:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
-def _deterministic_sample(items: List[Any], max_samples: Optional[int], seed: int) -> List[Any]:
-    if max_samples is None or max_samples >= len(items):
-        return items
+def _deterministic_indices(total: int, max_samples: Optional[int], seed: int) -> List[int]:
+    if max_samples is None or max_samples >= total:
+        return list(range(total))
     rng = random.Random(seed)
-    indices = sorted(rng.sample(range(len(items)), max_samples))
+    return sorted(rng.sample(range(total), max_samples))
+
+
+def _deterministic_sample(items: List[Any], max_samples: Optional[int], seed: int) -> List[Any]:
+    indices = _deterministic_indices(len(items), max_samples, seed)
     return [items[i] for i in indices]
 
 
@@ -41,7 +45,8 @@ def load_hotpotqa(
     from datasets import load_dataset
 
     ds = load_dataset("hotpotqa/hotpot_qa", "distractor", split=split)
-    rows = _deterministic_sample(list(ds), max_samples, seed)
+    indices = _deterministic_indices(len(ds), max_samples, seed)
+    rows = ds.select(indices)
 
     samples: List[RAGSample] = []
     for row in rows:
@@ -74,12 +79,17 @@ def load_beir_subset(
     max_queries: Optional[int] = 300,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Load a BEIR subset (fiqa, scifact, trec-covid) with corpus, queries, and qrels."""
+    """Load a BEIR subset (fiqa, scifact, trec-covid) via Parquet-native MTEB or BeIR."""
     from datasets import load_dataset
 
-    corpus_ds = load_dataset(f"BeIR/{dataset_name}", "corpus", split="corpus")
-    queries_ds = load_dataset(f"BeIR/{dataset_name}", "queries", split="queries")
-    qrels_ds = load_dataset(f"BeIR/{dataset_name}-qrels", split="test")
+    try:
+        corpus_ds = load_dataset(f"mteb/{dataset_name}", "corpus", split="corpus")
+        queries_ds = load_dataset(f"mteb/{dataset_name}", "queries", split="queries")
+        qrels_ds = load_dataset(f"mteb/{dataset_name}", "default", split="test")
+    except Exception:
+        corpus_ds = load_dataset(f"BeIR/{dataset_name}", "corpus", split="corpus")
+        queries_ds = load_dataset(f"BeIR/{dataset_name}", "queries", split="queries")
+        qrels_ds = load_dataset(f"BeIR/{dataset_name}-qrels", split="test")
 
     qrel_qids = {str(r["query-id"]) for r in qrels_ds}
     valid_queries = [q for q in queries_ds if str(q["_id"]) in qrel_qids]
@@ -160,8 +170,10 @@ def load_ragtruth(
         raw_info = src.get("source_info", "")
         if isinstance(raw_info, dict):
             context_text = raw_info.get("passages", "") or json.dumps(raw_info)
+            clean_query = raw_info.get("question") or str(row.get("prompt", ""))
         else:
             context_text = str(raw_info)
+            clean_query = str(row.get("prompt", ""))
 
         passages = [{
             "doc_id": f"ragtruth_{row['source_id']}",
@@ -175,7 +187,7 @@ def load_ragtruth(
             RAGSample(
                 sample_id=str(row["id"]),
                 dataset="ragtruth",
-                query=str(row.get("prompt", "")),
+                query=clean_query,
                 passages=passages,
                 reference_answer=str(row.get("response", "")),
                 metadata={
@@ -198,7 +210,8 @@ def load_conflictqa(
     from datasets import load_dataset
 
     ds = load_dataset("osunlp/ConflictQA", config_name, split=split)
-    rows = _deterministic_sample(list(ds), max_samples, seed)
+    indices = _deterministic_indices(len(ds), max_samples, seed)
+    rows = ds.select(indices)
 
     samples: List[RAGSample] = []
     for idx, row in enumerate(rows):

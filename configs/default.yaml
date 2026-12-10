@@ -4,8 +4,9 @@
   seeds: [42, 123, 456]
 
 models:
-  generator_id: "Qwen/Qwen2.5-7B-Instruct"
+  generator_id: "Qwen/Qwen3-8B"
   load_in_4bit: true
+  enable_thinking: false
   max_new_tokens: 512
   do_sample: true
   temperature: 0.2

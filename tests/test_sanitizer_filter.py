@@ -56,7 +56,7 @@ def test_credibility_drops_low_trust_blog():
             "title": "Wiki Fact",
             "domain": "en.wikipedia.org",
             "timestamp": "2025-11-10",
-            "text": "In 2025, official health reports confirmed updated daily dietary standards across adult populations.",
+            "text": "In 2025, official international health reports confirmed updated daily dietary and vitamin intake standards across adult populations worldwide.",
         },
     ]
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from src.verification.nli_utils import SharedNLIScorer
 
 
 INJECTION_PATTERNS = [
@@ -37,17 +38,27 @@ def extract_year(value: Optional[str]) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
+def _content_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 3}
+
+
 class WebTrustTemporalFilter:
-    """Function 2: Prompt-injection sanitizer, deterministic credibility scorer, and temporal filter."""
+    """Function 2: Sanitization, credibility, temporal eviction, and unified reranking."""
 
     def __init__(
         self,
         min_credibility: float = 0.45,
         high_credibility: float = 0.70,
+        supersession_contradict_threshold: float = 0.70,
+        corroboration_min_sources: int = 2,
+        assume_undated_local_older: bool = True,
         weights: Optional[Dict[str, float]] = None,
     ):
         self.min_credibility = min_credibility
         self.high_credibility = high_credibility
+        self.supersession_contradict_threshold = supersession_contradict_threshold
+        self.corroboration_min_sources = corroboration_min_sources
+        self.assume_undated_local_older = assume_undated_local_older
         self.weights = weights or {
             "authority": 0.50,
             "date_presence": 0.25,
@@ -140,4 +151,144 @@ class WebTrustTemporalFilter:
             "results": kept,
             "poison_blocked": poison_blocked,
             "low_cred_dropped": low_cred_dropped,
+        }
+
+    def filter_outliers(
+        self,
+        web_items: List[Dict[str, Any]],
+        nli_scorer: Optional[SharedNLIScorer] = None,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Drop isolated lower-authority outliers not corroborated by other web results."""
+        if len(web_items) < self.corroboration_min_sources:
+            return list(web_items), 0
+
+        corroborated: List[Dict[str, Any]] = []
+        outliers_dropped = 0
+
+        for i, item in enumerate(web_items):
+            if item.get("credibility", 0.0) >= self.high_credibility:
+                corroborated.append(item)
+                continue
+
+            tokens_i = _content_tokens(item.get("text", ""))
+            has_support = False
+            for j, peer in enumerate(web_items):
+                if i == j:
+                    continue
+                tokens_j = _content_tokens(peer.get("text", ""))
+                union_sz = len(tokens_i | tokens_j)
+                jaccard = (len(tokens_i & tokens_j) / union_sz) if union_sz else 0.0
+                if jaccard >= 0.15:
+                    if nli_scorer is not None:
+                        res = nli_scorer.predict_pairs([(peer["text"], item["text"])])[0]
+                        if res["contradiction"] < 0.50:
+                            has_support = True
+                            break
+                    else:
+                        has_support = True
+                        break
+
+            if has_support:
+                corroborated.append(item)
+            else:
+                outliers_dropped += 1
+
+        return corroborated, outliers_dropped
+
+    def evict_superseded_local(
+        self,
+        local_passages: List[Dict[str, Any]],
+        web_passages: List[Dict[str, Any]],
+        nli_scorer: SharedNLIScorer,
+    ) -> Dict[str, Any]:
+        """Evict local chunks contradicted by newer, high-credibility web passages."""
+        high_web = [
+            w for w in web_passages
+            if w.get("credibility", 0.0) >= self.high_credibility
+        ]
+        if not local_passages or not high_web:
+            return {
+                "surviving_local": list(local_passages),
+                "evicted_local": [],
+                "evicted_count": 0,
+            }
+
+        pairs_to_check: List[Tuple[str, str]] = []
+        pair_meta: List[Tuple[int, int, int, Optional[int]]] = []
+
+        for l_idx, loc in enumerate(local_passages):
+            loc_year = extract_year(loc.get("timestamp")) or extract_year(loc.get("text", "")[:200])
+            loc_text = f"{loc.get('title', '')} {loc.get('text', '')}".strip()
+
+            for w_idx, web in enumerate(high_web):
+                web_year = extract_year(web.get("timestamp")) or extract_year(web.get("text", "")[:200])
+                if web_year is None:
+                    continue
+                is_newer = (
+                    (loc_year is not None and web_year > loc_year)
+                    or (loc_year is None and self.assume_undated_local_older)
+                )
+                if is_newer:
+                    pairs_to_check.append((web.get("text", ""), loc_text))
+                    pair_meta.append((l_idx, w_idx, web_year, loc_year))
+
+        evicted_reasons: Dict[int, Dict[str, Any]] = {}
+        if pairs_to_check:
+            scores = nli_scorer.predict_pairs(pairs_to_check)
+            for (l_idx, w_idx, w_yr, l_yr), sc in zip(pair_meta, scores):
+                if sc["contradiction"] > self.supersession_contradict_threshold:
+                    if l_idx not in evicted_reasons:
+                        evicted_reasons[l_idx] = {
+                            "evicted_by_url": high_web[w_idx].get("url", ""),
+                            "web_year": w_yr,
+                            "local_year": l_yr,
+                            "contradict_prob": sc["contradiction"],
+                        }
+
+        surviving_local: List[Dict[str, Any]] = []
+        evicted_local: List[Dict[str, Any]] = []
+        for l_idx, loc in enumerate(local_passages):
+            if l_idx in evicted_reasons:
+                ev = dict(loc)
+                ev["eviction_info"] = evicted_reasons[l_idx]
+                evicted_local.append(ev)
+            else:
+                surviving_local.append(loc)
+
+        return {
+            "surviving_local": surviving_local,
+            "evicted_local": evicted_local,
+            "evicted_count": len(evicted_local),
+        }
+
+    def merge_and_rerank(
+        self,
+        query: str,
+        local_passages: List[Dict[str, Any]],
+        web_items: List[Dict[str, Any]],
+        nli_scorer: SharedNLIScorer,
+        reranker: Any,
+        top_k: int = 5,
+    ) -> Dict[str, Any]:
+        """Run full Function-2 filter, temporal eviction, and unified final Cross-Encoder rerank."""
+        filtered = self.filter_web_results(web_items)
+        corroborated_web, outliers_dropped = self.filter_outliers(
+            filtered["results"], nli_scorer=nli_scorer
+        )
+        evict_out = self.evict_superseded_local(
+            local_passages, corroborated_web, nli_scorer=nli_scorer
+        )
+
+        combined = evict_out["surviving_local"] + corroborated_web
+        final_evidence = reranker.rerank_passages(query, combined, top_k=top_k) if combined else []
+
+        return {
+            "final_evidence": final_evidence,
+            "surviving_local": evict_out["surviving_local"],
+            "surviving_web": corroborated_web,
+            "evicted_local": evict_out["evicted_local"],
+            "evicted_count": evict_out["evicted_count"],
+            "poison_blocked": filtered["poison_blocked"],
+            "low_cred_dropped": filtered["low_cred_dropped"],
+            "outliers_dropped": outliers_dropped,
         }

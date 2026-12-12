@@ -14,7 +14,7 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
-def format_evidence_block(evidence: List[Dict[str, Any]]) -> str:
+def format_evidence_block(evidence: List[Dict[str, Any]], max_chars_per_doc: int = 1200) -> str:
     """Format retrieved local and web passages with provenance tags."""
     if not evidence:
         return "No evidence passages available."
@@ -29,7 +29,7 @@ def format_evidence_block(evidence: List[Dict[str, Any]]) -> str:
         else:
             tag = f"[Local #{idx + 1}]"
         title = str(item.get("title", "")).strip()
-        text = str(item.get("text", "")).strip()
+        text = str(item.get("text", "")).strip()[:max_chars_per_doc]
         header = f"{tag} ({title})" if title else tag
         lines.append(f"{header}: {text}")
     return "\n\n".join(lines)
@@ -54,6 +54,7 @@ class LLMGenerator:
         load_in_4bit: bool = True,
         enable_thinking: bool = False,
         max_new_tokens: int = 512,
+        max_input_tokens: int = 4096,
         do_sample: bool = True,
         temperature: float = 0.2,
         top_p: float = 0.9,
@@ -64,6 +65,7 @@ class LLMGenerator:
         self.load_in_4bit = load_in_4bit
         self.enable_thinking = enable_thinking
         self.max_new_tokens = max_new_tokens
+        self.max_input_tokens = max_input_tokens
         self.do_sample = do_sample
         self.temperature = temperature
         self.top_p = top_p
@@ -85,6 +87,12 @@ class LLMGenerator:
             self._tokenizer.pad_token_id = self._tokenizer.eos_token_id
 
         model_kwargs: Dict[str, Any] = {"device_map": "auto"}
+        if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+            mem_map: Dict[Any, str] = {0: "4GiB", "cpu": "16GiB"}
+            for dev_idx in range(1, torch.cuda.device_count()):
+                mem_map[dev_idx] = "13GiB"
+            model_kwargs["max_memory"] = mem_map
+
         if self.load_in_4bit and torch.cuda.is_available():
             model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
@@ -148,7 +156,12 @@ class LLMGenerator:
 
         self._load_model()
         formatted = self._format_chat_prompt(prompt, sys_p)
-        inputs = self._tokenizer(formatted, return_tensors="pt").to(self._model.device)
+        inputs = self._tokenizer(
+            formatted,
+            return_tensors="pt",
+            truncation=True,
+            max_length=self.max_input_tokens,
+        ).to(self._model.device)
         prompt_tokens = int(inputs["input_ids"].shape[-1])
 
         gen_kwargs: Dict[str, Any] = {
@@ -160,13 +173,15 @@ class LLMGenerator:
             gen_kwargs["temperature"] = self.temperature
             gen_kwargs["top_p"] = self.top_p
 
-        with torch.no_grad():
+        with torch.inference_mode():
             output_ids = self._model.generate(**inputs, **gen_kwargs)
 
         new_ids = output_ids[0][prompt_tokens:]
         completion_tokens = int(new_ids.shape[-1])
         raw_text = self._tokenizer.decode(new_ids, skip_special_tokens=True)
         clean_text = THINK_BLOCK_RE.sub("", raw_text).strip()
+
+        del inputs, output_ids
 
         return {
             "text": clean_text,

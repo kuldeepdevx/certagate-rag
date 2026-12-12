@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -35,6 +36,17 @@ from experiments.metrics import (
     summarize_records,
 )
 from src.pipeline import CertaGateRAG
+
+
+def _cleanup_gpu() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -116,9 +128,12 @@ def _evaluate_beir_suite(
         seed_runs: Dict[str, List[Dict[str, float]]] = {
             "bm25": [], "dense": [], "static_hybrid": [], "certagate_stage0": []
         }
-        for seed in seeds:
-            beir = load_beir_subset(ds_name, max_queries=max_queries, seed=seed)
-            rag.index(beir["corpus"])
+        # Index static BEIR corpus ONCE per dataset (3x faster with identical embeddings)
+        first_beir = load_beir_subset(ds_name, max_queries=max_queries, seed=seeds[0])
+        rag.index(first_beir["corpus"])
+
+        for s_idx, seed in enumerate(seeds):
+            beir = first_beir if s_idx == 0 else load_beir_subset(ds_name, max_queries=max_queries, seed=seed)
             qrels = beir["qrels"]
             modes = {
                 "bm25": (1.0, False),
@@ -145,6 +160,8 @@ def _evaluate_beir_suite(
                 })
 
         out[ds_name] = {k: aggregate_seeds(v) for k, v in seed_runs.items()}
+        _cleanup_gpu()
+
     with open(results_dir / "beir_summary.json", "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
     return out
@@ -236,6 +253,7 @@ def _evaluate_benchmarks(
             )
             seed_summaries[sys_name].append(summarize_records(recs))
             last_seed_f1s[sys_name] = [r["f1"] for r in recs]
+        _cleanup_gpu()
 
     agg = {s: aggregate_seeds(v) for s, v in seed_summaries.items()}
     sig = {}
@@ -291,11 +309,12 @@ def _evaluate_ablations(
             checkpoint_every,
         )
         summary[stage_name] = summarize_records(recs)
+    _cleanup_gpu()
     return summary
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run CertaGate-RAG Kaggle Evaluation Suite")
+    parser = argparse.ArgumentParser(description="Run CertaGate-RAG Evaluation Suite")
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--suite", choices=["beir", "qa", "stress", "ablation", "all"], default="all")
     parser.add_argument("--max-queries", type=int, default=300)
@@ -374,7 +393,6 @@ def main() -> None:
     with open(results_dir / "eval_summary.json", "w", encoding="utf-8") as f:
         json.dump(full_report, f, indent=2)
 
-    # Flatten main QA/stress comparison tables to CSV for quick plotting and paper tables
     csv_rows: List[Dict[str, Any]] = []
     for ds_key in ("hotpotqa", "temporal_override", "poison_web"):
         if ds_key not in full_report:

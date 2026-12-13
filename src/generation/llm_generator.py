@@ -8,10 +8,10 @@ from typing import Any, Callable, Dict, List, Optional
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a precise, evidence-grounded assistant. Answer concisely in 1-2 short "
-    "sentences using ONLY the provided evidence passages. Cite every factual claim "
-    "inline using the exact passage tag such as [Local #1] or [Web: domain, date]. "
-    "Do not invent facts or add unnecessary commentary."
+    "You are a precise, evidence-grounded assistant. Answer directly with the exact "
+    "short answer (name, date, yes/no, or 1 concise sentence) using ONLY the provided "
+    "evidence passages, followed by inline citations like [Local #1] or [Web: domain, date]. "
+    "Do not invent facts or add extra filler."
 )
 
 

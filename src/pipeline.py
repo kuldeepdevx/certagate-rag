@@ -68,6 +68,7 @@ class CertaGateRAG:
             coverage_threshold=g_cfg["coverage_threshold"],
             local_conflict_threshold=g_cfg["local_conflict_threshold"],
             temporal_cues=g_cfg["temporal_cues"],
+            relevance_fn=retriever._score_rerank,
         )
         web_search = WebSearchCache(
             db_path=w_cfg["cache_db_path"],

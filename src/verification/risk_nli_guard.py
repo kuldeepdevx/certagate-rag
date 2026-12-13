@@ -23,6 +23,21 @@ def _passage_text(p: Dict[str, Any]) -> str:
     return f"{p.get('title', '')} {p.get('text', '')}".strip()
 
 
+def _expand_passage_chunks(text: str, max_words: int = 280, stride_words: int = 200) -> List[str]:
+    """Split oversized contexts into overlapping chunks so DeBERTa-v3 512-token window never truncates tail facts."""
+    words = text.split()
+    if len(words) <= max_words:
+        return [text]
+    chunks: List[str] = []
+    for start in range(0, len(words), stride_words):
+        chunk = " ".join(words[start : start + max_words])
+        if chunk:
+            chunks.append(chunk)
+        if start + max_words >= len(words):
+            break
+    return chunks
+
+
 def _is_web_passage(p: Dict[str, Any]) -> bool:
     src = str(p.get("source", "")).lower()
     return src.startswith("web") or bool(p.get("domain"))
@@ -113,12 +128,16 @@ class RiskAdaptiveNLIGuard:
             core = next((s for s in sentences if len(s.split()) >= 4), sentences[0])
             checked_sentences = [core]
 
-        ev_texts = [_passage_text(p) for p in evidence]
+        ev_chunk_list: List[Tuple[int, str]] = []
+        for e_idx, p in enumerate(evidence):
+            for chunk in _expand_passage_chunks(_passage_text(p)):
+                ev_chunk_list.append((e_idx, chunk))
+
         pairs: List[Tuple[str, str]] = []
         pair_map: List[Tuple[int, int]] = []
         for s_idx, sent in enumerate(checked_sentences):
-            for e_idx, etext in enumerate(ev_texts):
-                pairs.append((etext, sent))
+            for e_idx, chunk_text in ev_chunk_list:
+                pairs.append((chunk_text, sent))
                 pair_map.append((s_idx, e_idx))
 
         raw_scores = self.nli.predict_pairs(pairs)
@@ -196,8 +215,9 @@ class RiskAdaptiveNLIGuard:
         entailed_passages = [evidence[i] for i in sorted(entailed_indices)]
         conflicting_passages = [evidence[i] for i in sorted(conflicting_indices)]
 
+        is_high_risk = str(risk_level).lower() == "high"
         irreconcilable = disagreement_entropy >= self.disagreement_entropy_max
-        insufficient = er < self.faithfulness_threshold or len(entailed_passages) == 0
+        insufficient = is_high_risk and (er < self.faithfulness_threshold or len(entailed_passages) == 0)
         needs_repair = (unsupported_count > 0 or contradicted_count > 0) and not irreconcilable
         should_abstain = irreconcilable or insufficient or contradicted_count > 0
 

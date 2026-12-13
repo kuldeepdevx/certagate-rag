@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from src.verification.nli_utils import SharedNLIScorer
 
 
@@ -27,10 +28,12 @@ class DualSufficiencyGate:
         coverage_threshold: float = 0.55,
         local_conflict_threshold: float = 0.70,
         temporal_cues: Optional[Sequence[str]] = None,
+        relevance_fn: Optional[Callable[[str, List[str]], List[float]]] = None,
     ):
         self.nli = nli_scorer
         self.coverage_threshold = coverage_threshold
         self.local_conflict_threshold = local_conflict_threshold
+        self.relevance_fn = relevance_fn
         cues = temporal_cues if temporal_cues is not None else DEFAULT_TEMPORAL_CUES
         self._temporal_patterns = [
             re.compile(rf"\b{re.escape(str(c).lower())}\b") for c in cues
@@ -62,9 +65,16 @@ class DualSufficiencyGate:
             }
 
         texts = [self._passage_text(p) for p in local_passages]
-        cov_pairs: List[Tuple[str, str]] = [(t, query) for t in texts]
-        cov_scores = self.nli.predict_pairs(cov_pairs)
-        eq = max(s["entailment"] for s in cov_scores) if cov_scores else 0.0
+        if self.relevance_fn is not None:
+            if all("rerank_score" in p for p in local_passages):
+                logits = [float(p["rerank_score"]) for p in local_passages]
+            else:
+                logits = [float(s) for s in self.relevance_fn(query, texts)]
+            eq = max(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in logits) if logits else 0.0
+        else:
+            cov_pairs: List[Tuple[str, str]] = [(t, query) for t in texts]
+            cov_scores = self.nli.predict_pairs(cov_pairs)
+            eq = max(s["entailment"] for s in cov_scores) if cov_scores else 0.0
 
         # Bidirectional pairwise contradiction check over top-3 local chunks
         top3 = texts[:3]

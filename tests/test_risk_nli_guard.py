@@ -1,5 +1,5 @@
 from src.verification.nli_utils import SharedNLIScorer
-from src.verification.risk_nli_guard import RiskAdaptiveNLIGuard
+from src.verification.risk_nli_guard import RiskAdaptiveNLIGuard, split_sentences
 
 
 def _mock_nli_fn(pairs):
@@ -34,6 +34,7 @@ def test_risk_adaptive_depth_switching():
         web_triggered=False,
         local_conflict=False,
     )
+    assert split_sentences("Paris [Local #1].") == ["Paris"]
     assert fast["mode"] == "fast_core"
     assert fast["checked_count"] == 1
     assert fast["er"] == 1.0

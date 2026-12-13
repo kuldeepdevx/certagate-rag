@@ -8,9 +8,10 @@ from typing import Any, Callable, Dict, List, Optional
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a precise, evidence-grounded assistant. Answer the question using ONLY "
-    "the provided evidence passages. Cite every factual claim inline using the exact "
-    "passage tag such as [Local #1] or [Web: domain, date]. Do not invent facts."
+    "You are a precise, evidence-grounded assistant. Answer concisely in 1-2 short "
+    "sentences using ONLY the provided evidence passages. Cite every factual claim "
+    "inline using the exact passage tag such as [Local #1] or [Web: domain, date]. "
+    "Do not invent facts or add unnecessary commentary."
 )
 
 
@@ -86,12 +87,10 @@ class LLMGenerator:
         if self._tokenizer.pad_token_id is None and self._tokenizer.eos_token_id is not None:
             self._tokenizer.pad_token_id = self._tokenizer.eos_token_id
 
-        model_kwargs: Dict[str, Any] = {"device_map": "auto"}
         if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
-            mem_map: Dict[Any, str] = {0: "4GiB", "cpu": "16GiB"}
-            for dev_idx in range(1, torch.cuda.device_count()):
-                mem_map[dev_idx] = "13GiB"
-            model_kwargs["max_memory"] = mem_map
+            model_kwargs: Dict[str, Any] = {"device_map": {"": 1}}
+        else:
+            model_kwargs = {"device_map": "auto"}
 
         if self.load_in_4bit and torch.cuda.is_available():
             model_kwargs["quantization_config"] = BitsAndBytesConfig(

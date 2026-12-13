@@ -32,9 +32,11 @@ class SharedNLIScorer:
     def _load_model(self) -> None:
         if self._model is not None:
             return
+        import torch
         from sentence_transformers import CrossEncoder
 
-        self._model = CrossEncoder(self.model_id, max_length=self.max_length)
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self._model = CrossEncoder(self.model_id, max_length=self.max_length, device=device)
         id2label = getattr(self._model.model.config, "id2label", None) or {}
         if id2label:
             for idx, name in id2label.items():

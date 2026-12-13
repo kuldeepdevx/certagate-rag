@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import closing
 import json
 from pathlib import Path
@@ -65,9 +66,9 @@ class WebSearchCache:
             return ""
 
     @staticmethod
-    def _fetch_clean_page(url: str) -> tuple[str, Optional[str]]:
-        """Fetch full text and publication date using trafilatura when available."""
-        try:
+    def _fetch_clean_page(url: str, timeout_sec: float = 5.0) -> tuple[str, Optional[str]]:
+        """Fetch full text and publication date using trafilatura with strict timeout."""
+        def _download_and_extract() -> tuple[str, Optional[str]]:
             import trafilatura
 
             downloaded = trafilatura.fetch_url(url)
@@ -77,15 +78,23 @@ class WebSearchCache:
             pub_date = meta.date if meta and getattr(meta, "date", None) else None
             text = trafilatura.extract(downloaded, include_comments=False, include_tables=True) or ""
             return text[:4000], pub_date
-        except Exception:
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_download_and_extract)
+        try:
+            res = future.result(timeout=timeout_sec)
+            executor.shutdown(wait=False)
+            return res
+        except (FuturesTimeoutError, Exception):
+            executor.shutdown(wait=False)
             return "", None
 
     def search(
         self,
         query: str,
         fetch_full_text: bool = True,
-        delay_sec: float = 0.5,
-        max_retries: int = 3,
+        delay_sec: float = 0.1,
+        max_retries: int = 2,
     ) -> List[Dict[str, Any]]:
         """Return cached web results or fetch fresh ones via ddgs with backoff."""
         cached = self.get_cached(query)
@@ -127,6 +136,6 @@ class WebSearchCache:
                 "source": "web_ddgs",
             })
 
-        if search_succeeded and raw_results:
+        if search_succeeded:
             self.set_cached(query, raw_results)
         return raw_results

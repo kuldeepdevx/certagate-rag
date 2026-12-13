@@ -38,7 +38,7 @@ class AdaptiveHybridRetriever:
         rerank_margin_threshold: float = 0.08,
         alpha_slope: float = 2.0,
         alpha_bias: float = -0.5,
-        embed_batch_size: int = 64,
+        embed_batch_size: int = 256,
         embed_fn: Optional[Callable[[List[str]], np.ndarray]] = None,
         rerank_fn: Optional[Callable[[str, List[str]], List[float]]] = None,
     ):
@@ -64,9 +64,13 @@ class AdaptiveHybridRetriever:
             vecs = np.asarray(self._embed_fn(texts), dtype=np.float32)
         else:
             if self._embedder is None:
+                import torch
                 from sentence_transformers import SentenceTransformer
 
-                self._embedder = SentenceTransformer(self.embedder_id)
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+                self._embedder = SentenceTransformer(self.embedder_id, device=device)
+                if torch.cuda.is_available():
+                    self._embedder.half()
 
             encode_inputs = texts
             if is_query and "bge" in self.embedder_id.lower():
@@ -88,14 +92,19 @@ class AdaptiveHybridRetriever:
         if self._rerank_fn is not None:
             return [float(s) for s in self._rerank_fn(query, texts)]
         if self._reranker is None:
+            import torch
             from sentence_transformers import CrossEncoder
 
+            device = "cuda:0" if torch.cuda.is_available() else "cpu"
             self._reranker = CrossEncoder(
                 self.reranker_id,
                 max_length=self.reranker_max_length,
+                device=device,
             )
+            if torch.cuda.is_available():
+                self._reranker.model.half()
         pairs = [(query, t) for t in texts]
-        scores = self._reranker.predict(pairs, batch_size=32)
+        scores = self._reranker.predict(pairs, batch_size=64, show_progress_bar=False)
         return [float(s) for s in scores]
 
     def index(self, passages: List[Dict[str, Any]]) -> None:

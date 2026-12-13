@@ -4,6 +4,7 @@ import argparse
 import gc
 import json
 from pathlib import Path
+import time
 from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 import yaml
@@ -82,13 +83,16 @@ def _run_with_checkpoint(
     items: List[Dict[str, Any]],
     eval_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
     checkpoint_every: int = 50,
+    progress_label: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     existing = _load_jsonl(ckpt_path)
     done_ids = {str(r["sample_id"]) for r in existing}
     results = list(existing)
     buffer: List[Dict[str, Any]] = []
+    total = len(items)
+    t_start = time.perf_counter()
 
-    for item in items:
+    for idx, item in enumerate(items, start=1):
         sid = str(item["sample_id"])
         if sid in done_ids:
             continue
@@ -96,6 +100,9 @@ def _run_with_checkpoint(
         rec["sample_id"] = sid
         results.append(rec)
         buffer.append(rec)
+        if progress_label and (idx % 25 == 0 or idx == total):
+            elapsed = time.perf_counter() - t_start
+            print(f"[{progress_label}] {idx}/{total} queries ({elapsed:.1f}s)", flush=True)
         if len(buffer) >= checkpoint_every:
             _append_jsonl(ckpt_path, buffer)
             buffer = []
@@ -128,9 +135,14 @@ def _evaluate_beir_suite(
         seed_runs: Dict[str, List[Dict[str, float]]] = {
             "bm25": [], "dense": [], "static_hybrid": [], "certagate_stage0": []
         }
-        # Index static BEIR corpus ONCE per dataset (3x faster with identical embeddings)
+        # Index static BEIR corpus ONCE per dataset (identical embeddings across seeds)
+        t_load = time.perf_counter()
         first_beir = load_beir_subset(ds_name, max_queries=max_queries, seed=seeds[0])
         rag.index(first_beir["corpus"])
+        print(
+            f"[beir:{ds_name}] indexed {len(first_beir['corpus'])} docs in {time.perf_counter() - t_load:.1f}s",
+            flush=True,
+        )
 
         for s_idx, seed in enumerate(seeds):
             beir = first_beir if s_idx == 0 else load_beir_subset(ds_name, max_queries=max_queries, seed=seed)
@@ -142,6 +154,7 @@ def _evaluate_beir_suite(
                 "certagate_stage0": (None, None),
             }
             for mode_name, (alpha_ov, force_rr) in modes.items():
+                t_mode = time.perf_counter()
                 ndcgs = []
                 rerank_cnt = 0
                 for q in beir["queries"]:
@@ -154,10 +167,17 @@ def _evaluate_beir_suite(
                     ndcgs.append(compute_ndcg_at_k(ranked_ids, qrels.get(qid, {}), k=10))
                     if res["reranker_used"]:
                         rerank_cnt += 1
+                ndcg_mean = float(sum(ndcgs) / max(1, len(ndcgs)) * 100.0)
+                rr_pct = float(rerank_cnt / max(1, len(beir["queries"])) * 100.0)
                 seed_runs[mode_name].append({
-                    "ndcg_at_10": float(sum(ndcgs) / max(1, len(ndcgs)) * 100.0),
-                    "reranker_call_pct": float(rerank_cnt / max(1, len(beir["queries"])) * 100.0),
+                    "ndcg_at_10": ndcg_mean,
+                    "reranker_call_pct": rr_pct,
                 })
+                print(
+                    f"[beir:{ds_name}] seed={seed} mode={mode_name} "
+                    f"nDCG@10={ndcg_mean:.2f} rerank={rr_pct:.1f}% ({time.perf_counter() - t_mode:.1f}s)",
+                    flush=True,
+                )
 
         out[ds_name] = {k: aggregate_seeds(v) for k, v in seed_runs.items()}
         _cleanup_gpu()
@@ -241,25 +261,44 @@ def _evaluate_benchmarks(
     n_boot: int,
 ) -> Dict[str, Any]:
     seed_summaries: Dict[str, List[Dict[str, float]]] = {s: [] for s in systems}
-    last_seed_f1s: Dict[str, List[float]] = {}
+    pooled_seed_f1s: Dict[str, List[float]] = {s: [] for s in systems}
 
     for seed in seeds:
+        t_seed = time.perf_counter()
         items = loader_fn(seed)
-        rag.index(passages_fn(items))
+        passages = passages_fn(items)
+        rag.index(passages)
+        print(
+            f"[eval:{dataset_name}] seed={seed} loaded {len(items)} queries / {len(passages)} passages "
+            f"in {time.perf_counter() - t_seed:.1f}s",
+            flush=True,
+        )
         for sys_name, sys_obj in systems.items():
+            t_sys = time.perf_counter()
             ckpt = results_dir / "checkpoints" / f"{dataset_name}_{sys_name}_seed{seed}.jsonl"
             recs = _run_with_checkpoint(
-                ckpt, items, lambda it, sn=sys_name, so=sys_obj: _score_single_output(sn, so, it), checkpoint_every
+                ckpt,
+                items,
+                lambda it, sn=sys_name, so=sys_obj: _score_single_output(sn, so, it),
+                checkpoint_every,
+                progress_label=f"{dataset_name}:{sys_name}:s{seed}",
             )
-            seed_summaries[sys_name].append(summarize_records(recs))
-            last_seed_f1s[sys_name] = [r["f1"] for r in recs]
+            summ = summarize_records(recs)
+            seed_summaries[sys_name].append(summ)
+            pooled_seed_f1s[sys_name].extend(r["f1"] for r in recs)
+            print(
+                f"[eval:{dataset_name}] seed={seed} system={sys_name} DONE in {time.perf_counter() - t_sys:.1f}s | "
+                f"F1={summ.get('f1', 0.0):.2f} EM={summ.get('em', 0.0):.2f} "
+                f"Abstain={summ.get('abstain_pct', 0.0):.1f}% Web={summ.get('web_calls_pct', 0.0):.1f}%",
+                flush=True,
+            )
         _cleanup_gpu()
 
     agg = {s: aggregate_seeds(v) for s, v in seed_summaries.items()}
     sig = {}
-    if "certagate_rag" in last_seed_f1s:
-        cg_f1 = last_seed_f1s["certagate_rag"]
-        for sys_name, b_f1 in last_seed_f1s.items():
+    if "certagate_rag" in pooled_seed_f1s and pooled_seed_f1s["certagate_rag"]:
+        cg_f1 = pooled_seed_f1s["certagate_rag"]
+        for sys_name, b_f1 in pooled_seed_f1s.items():
             if sys_name != "certagate_rag":
                 sig[sys_name] = paired_bootstrap_test(cg_f1, b_f1, n_boot=n_boot, seed=42)
     return {"metrics": agg, "bootstrap_vs_certagate_f1": sig}
@@ -268,6 +307,7 @@ def _evaluate_benchmarks(
 def _evaluate_ragtruth_detection(
     rag: CertaGateRAG, max_samples: int, seed: int
 ) -> Dict[str, float]:
+    t0 = time.perf_counter()
     samples = load_ragtruth(split="test", max_samples=max_samples, seed=seed)
     y_true, y_pred = [], []
     for s in samples:
@@ -281,7 +321,12 @@ def _evaluate_ragtruth_detection(
         flagged = 1 if (check["er"] < rag.nli_guard.faithfulness_threshold or check["should_abstain"]) else 0
         y_true.append(has_hallucination)
         y_pred.append(flagged)
-    return compute_binary_f1(y_true, y_pred)
+    out = compute_binary_f1(y_true, y_pred)
+    print(
+        f"[ragtruth] evaluated {len(samples)} samples in {time.perf_counter() - t0:.1f}s | F1={out['f1']:.3f}",
+        flush=True,
+    )
+    return out
 
 
 def _evaluate_ablations(
@@ -301,14 +346,21 @@ def _evaluate_ablations(
     }
     summary: Dict[str, Any] = {}
     for stage_name, toggles in stages.items():
+        t_st = time.perf_counter()
         ckpt = results_dir / "checkpoints" / f"ablation_{stage_name}_seed{seed}.jsonl"
         recs = _run_with_checkpoint(
             ckpt,
             items,
             lambda it, tg=toggles: _score_single_output("certagate_rag", rag, it, ablation_kwargs=tg),
             checkpoint_every,
+            progress_label=f"ablation:{stage_name}",
         )
         summary[stage_name] = summarize_records(recs)
+        print(
+            f"[ablation:{stage_name}] DONE in {time.perf_counter() - t_st:.1f}s | "
+            f"F1={summary[stage_name].get('f1', 0.0):.2f} EvictAcc={summary[stage_name].get('temporal_eviction_acc_pct', 0.0):.1f}%",
+            flush=True,
+        )
     _cleanup_gpu()
     return summary
 
@@ -319,6 +371,11 @@ def main() -> None:
     parser.add_argument("--suite", choices=["beir", "qa", "stress", "ablation", "all"], default="all")
     parser.add_argument("--max-queries", type=int, default=300)
     parser.add_argument("--seeds", type=int, nargs="+", default=None)
+    parser.add_argument(
+        "--live-web-qa",
+        action="store_true",
+        help="Allow live DuckDuckGo web calls on offline HotpotQA (disabled by default to avoid hangs/contamination).",
+    )
     args = parser.parse_args()
 
     with open(Path(args.config), "r", encoding="utf-8") as f:
@@ -331,9 +388,17 @@ def main() -> None:
     ckpt_every = int(e_cfg["checkpoint_every"])
     n_boot = int(e_cfg["bootstrap_samples"])
 
+    summary_path = results_dir / "eval_summary.json"
+    full_report: Dict[str, Any] = {}
+    if summary_path.exists():
+        try:
+            with open(summary_path, "r", encoding="utf-8") as f:
+                full_report = json.load(f)
+        except Exception:
+            full_report = {}
+
     rag = CertaGateRAG.from_config(args.config)
     systems = _build_systems(rag, cfg)
-    full_report: Dict[str, Any] = {}
 
     if args.suite in ("beir", "all"):
         full_report["beir"] = _evaluate_beir_suite(rag, results_dir, args.max_queries, seeds)
@@ -348,6 +413,7 @@ def main() -> None:
                     "reference_answer": s.reference_answer,
                     "risk_level": "low",
                     "is_answerable": True,
+                    **({} if args.live_web_qa else {"web_items_override": []}),
                 }
                 for s in load_hotpotqa(max_samples=args.max_queries, seed=sd)
             ]
@@ -390,8 +456,9 @@ def main() -> None:
             rag, results_dir, min(args.max_queries, 200), seeds[0], ckpt_every
         )
 
-    with open(results_dir / "eval_summary.json", "w", encoding="utf-8") as f:
+    with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(full_report, f, indent=2)
+    print(f"[eval] Saved {summary_path}", flush=True)
 
     csv_rows: List[Dict[str, Any]] = []
     for ds_key in ("hotpotqa", "temporal_override", "poison_web"):
@@ -406,6 +473,7 @@ def main() -> None:
 
     if csv_rows:
         pd.DataFrame(csv_rows).to_csv(results_dir / "eval_table.csv", index=False)
+        print(f"[eval] Saved {results_dir / 'eval_table.csv'}", flush=True)
 
 
 if __name__ == "__main__":

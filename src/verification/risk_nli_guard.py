@@ -15,8 +15,8 @@ def split_sentences(text: str) -> List[str]:
     if not text or not text.strip():
         return []
     cleaned = PROVENANCE_TAG_RE.sub("", text).strip()
-    parts = [p.strip() for p in SENTENCE_SPLIT_RE.split(cleaned) if p and p.strip()]
-    return [p for p in parts if len(p.split()) >= 2]
+    parts = [p.strip().rstrip(".!?").strip() for p in SENTENCE_SPLIT_RE.split(cleaned) if p and p.strip()]
+    return [p for p in parts if p and re.search(r"[A-Za-z0-9]", p)]
 
 
 def _passage_text(p: Dict[str, Any]) -> str:

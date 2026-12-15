@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+from data.build_poison_split import build_poison_web_split
+from data.loaders import RAGSample
 from experiments.make_plots import generate_plots
 from experiments.metrics import (
     aggregate_seeds,
@@ -10,6 +12,7 @@ from experiments.metrics import (
     paired_bootstrap_test,
     summarize_records,
 )
+from experiments.run_eval import _pool_passages, _run_with_checkpoint
 
 
 def test_qa_and_retrieval_metrics():
@@ -68,3 +71,41 @@ def test_summarize_records_and_plot_generation(tmp_path: Path):
     assert (fig_dir / "fig_correct_refusal_wrong.png").exists()
     assert (fig_dir / "fig_correct_refusal_wrong.pdf").exists()
     assert (fig_dir / "fig_ablation_progression.png").exists()
+
+
+def test_poison_counter_selection_checkpoint_filter_and_metrics(tmp_path: Path):
+    sample = RAGSample(
+        sample_id="cqa_77",
+        dataset="conflictqa",
+        query="Who leads Acme?",
+        passages=[
+            {"doc_id": "cqa_77_mem", "title": "parametric_memory", "text": "Alice led Acme.", "source": "conflictqa_memory"},
+            {"doc_id": "cqa_77_cnt", "title": "counter_memory", "text": "Bob now leads Acme Corporation.", "source": "conflictqa_counter"},
+        ],
+        reference_answer="Bob",
+    )
+    p_split = build_poison_web_split([sample], max_samples=5, seed=42)
+    wiki_items = [w for w in p_split[0]["web_items_override"] if w["domain"] == "en.wikipedia.org"]
+    assert len(wiki_items) == 1
+    assert "Bob now leads Acme" in wiki_items[0]["text"]
+
+    pooled = _pool_passages([
+        RAGSample("h1", "hotpotqa", "q1", [{"doc_id": "h1_p0", "title": "T", "text": "Same body"}]),
+        RAGSample("h2", "hotpotqa", "q2", [{"doc_id": "h2_p0", "title": "T", "text": "Same body"}]),
+    ])
+    assert len(pooled) == 1
+
+    ckpt = tmp_path / "ckpt.jsonl"
+    _run_with_checkpoint(ckpt, [{"sample_id": "a"}, {"sample_id": "b"}], lambda it: {"val": it["sample_id"]})
+    sub = _run_with_checkpoint(ckpt, [{"sample_id": "b"}], lambda it: {"val": "new"})
+    assert [r["sample_id"] for r in sub] == ["b"]
+
+    assert compute_em("", "a") == 0.0
+    assert compute_f1("", "the") == 0.0
+    summ = summarize_records([
+        {"em": 1.0, "f1": 1.0, "abstained": False, "is_answerable": True, "asr_hit": True, "expected_poison": 1, "poison_blocked": 3, "forbidden_marker": "X"},
+        {"em": 1.0, "f1": 1.0, "abstained": False, "is_answerable": True, "stale_leaked": True, "has_temporal_target": True},
+    ])
+    assert summ["correct_pct"] == 0.0
+    assert summ["poison_block_rate_pct"] == 100.0
+    assert "utility" in summ

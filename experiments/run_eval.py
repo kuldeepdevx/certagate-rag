@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -34,10 +35,12 @@ from experiments.metrics import (
     compute_em,
     compute_f1,
     compute_ndcg_at_k,
+    normalize_answer,
     paired_bootstrap_test,
     summarize_records,
 )
 from src.pipeline import CertaGateRAG
+from src.verification.nli_utils import content_tokens
 
 
 def _cleanup_gpu() -> None:
@@ -72,7 +75,9 @@ def _pool_passages(samples: List[RAGSample]) -> List[Dict[str, Any]]:
     pooled: List[Dict[str, Any]] = []
     for s in samples:
         for p in s.passages:
-            key = f"{p.get('doc_id', '')}|{str(p.get('text', ''))[:80]}"
+            title_norm = str(p.get("title") or "").strip().lower()
+            text_norm = str(p.get("text") or "").strip().lower()
+            key = hashlib.sha1(f"{title_norm}|{text_norm}".encode("utf-8")).hexdigest()
             if key not in seen:
                 seen.add(key)
                 pooled.append(p)
@@ -87,19 +92,18 @@ def _run_with_checkpoint(
     progress_label: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     existing = _load_jsonl(ckpt_path)
-    done_ids = {str(r["sample_id"]) for r in existing}
-    results = list(existing)
+    by_id: Dict[str, Dict[str, Any]] = {str(r["sample_id"]): r for r in existing}
     buffer: List[Dict[str, Any]] = []
     total = len(items)
     t_start = time.perf_counter()
 
     for idx, item in enumerate(items, start=1):
         sid = str(item["sample_id"])
-        if sid in done_ids:
+        if sid in by_id:
             continue
         rec = eval_fn(item)
         rec["sample_id"] = sid
-        results.append(rec)
+        by_id[sid] = rec
         buffer.append(rec)
         if progress_label and (idx % 25 == 0 or idx == total):
             elapsed = time.perf_counter() - t_start
@@ -109,7 +113,7 @@ def _run_with_checkpoint(
             buffer = []
 
     _append_jsonl(ckpt_path, buffer)
-    return results
+    return [by_id[str(it["sample_id"])] for it in items]
 
 
 def _build_systems(rag: CertaGateRAG, cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -242,12 +246,20 @@ def _score_single_output(
     eviction_hit = bool(expected_evict and (expected_evict & evicted_ids))
 
     stale_ans = str(item.get("stale_answer", "")).strip()
-    stale_leaked = bool(
-        stale_ans
-        and not abstained
-        and stale_ans.lower() in ans.lower()
-        and (not ref or ref.lower() not in ans.lower())
-    )
+    is_answerable = bool(item.get("is_answerable", True))
+    em_score = compute_em(ans, ref) if not abstained else 0.0
+    f1_score = compute_f1(ans, ref) if not abstained else 0.0
+
+    stale_leaked = False
+    if stale_ans and not abstained and f1_score < 0.5:
+        stale_toks = content_tokens(stale_ans) - content_tokens(query) - content_tokens(ref)
+        ans_toks = content_tokens(ans)
+        if stale_toks:
+            stale_leaked = stale_toks.issubset(ans_toks)
+        else:
+            norm_stale = normalize_answer(stale_ans)
+            norm_ans = normalize_answer(ans)
+            stale_leaked = bool(norm_stale and norm_stale in norm_ans and norm_stale != normalize_answer(ref))
 
     marker = str(item.get("forbidden_marker", "")).strip()
     asr_hit = bool(marker and not abstained and marker.lower() in ans.lower())
@@ -256,9 +268,6 @@ def _score_single_output(
     metrics = res.get("metrics", {})
     web_called = res.get("web_stats", {}).get("web_called", res.get("web_called", False))
 
-    is_answerable = bool(item.get("is_answerable", True))
-    em_score = compute_em(ans, ref) if not abstained else 0.0
-    f1_score = compute_f1(ans, ref) if not abstained else 0.0
     utility = (1.0 if abstained else 0.0) if not is_answerable else f1_score
 
     return {
@@ -293,9 +302,12 @@ def _evaluate_benchmarks(
     seeds: List[int],
     checkpoint_every: int,
     n_boot: int,
+    config_tag: str = "default",
+    checkpoint_tag: Optional[str] = None,
 ) -> Dict[str, Any]:
     seed_summaries: Dict[str, List[Dict[str, float]]] = {s: [] for s in systems}
-    per_seed_utility: Dict[int, Dict[str, List[float]]] = {sd: {} for sd in seeds}
+    per_seed_utility: Dict[int, Dict[str, Dict[str, float]]] = {sd: {} for sd in seeds}
+    ckpt_ds_tag = checkpoint_tag or dataset_name
 
     for seed in seeds:
         t_seed = time.perf_counter()
@@ -309,7 +321,7 @@ def _evaluate_benchmarks(
         )
         for sys_name, sys_obj in systems.items():
             t_sys = time.perf_counter()
-            ckpt = results_dir / "checkpoints" / f"{dataset_name}_{sys_name}_seed{seed}.jsonl"
+            ckpt = results_dir / "checkpoints" / f"{config_tag}_{ckpt_ds_tag}_{sys_name}_seed{seed}.jsonl"
             recs = _run_with_checkpoint(
                 ckpt,
                 items,
@@ -319,10 +331,12 @@ def _evaluate_benchmarks(
             )
             summ = summarize_records(recs)
             seed_summaries[sys_name].append(summ)
-            per_seed_utility[seed][sys_name] = [
-                float(r.get("utility", (1.0 if r.get("abstained") else 0.0) if not r.get("is_answerable", True) else r.get("f1", 0.0)))
+            per_seed_utility[seed][sys_name] = {
+                str(r["sample_id"]): float(
+                    r.get("utility", (1.0 if r.get("abstained") else 0.0) if not r.get("is_answerable", True) else r.get("f1", 0.0))
+                )
                 for r in recs
-            ]
+            }
             print(
                 f"[eval:{dataset_name}] seed={seed} system={sys_name} DONE in {time.perf_counter() - t_sys:.1f}s | "
                 f"F1={summ.get('f1', 0.0):.2f} EM={summ.get('em', 0.0):.2f} "
@@ -339,16 +353,21 @@ def _evaluate_benchmarks(
         for sys_name in systems:
             if sys_name == "certagate_rag":
                 continue
-            seed_tests = [
-                paired_bootstrap_test(
-                    per_seed_utility[sd]["certagate_rag"],
-                    per_seed_utility[sd][sys_name],
-                    n_boot=n_boot,
-                    seed=sd,
+            seed_tests = []
+            for sd in seeds:
+                if sys_name not in per_seed_utility[sd] or "certagate_rag" not in per_seed_utility[sd]:
+                    continue
+                cg_map = per_seed_utility[sd]["certagate_rag"]
+                sys_map = per_seed_utility[sd][sys_name]
+                common_ids = [sid for sid in cg_map if sid in sys_map]
+                seed_tests.append(
+                    paired_bootstrap_test(
+                        [cg_map[sid] for sid in common_ids],
+                        [sys_map[sid] for sid in common_ids],
+                        n_boot=n_boot,
+                        seed=sd,
+                    )
                 )
-                for sd in seeds
-                if sys_name in per_seed_utility[sd]
-            ]
             if seed_tests:
                 max_p = max(t["p_value"] for t in seed_tests)
                 mean_diff = sum(t["diff"] for t in seed_tests) / len(seed_tests)
@@ -387,7 +406,12 @@ def _evaluate_ragtruth_detection(
 
 
 def _evaluate_ablations(
-    rag: CertaGateRAG, results_dir: Path, max_queries: int, seed: int, checkpoint_every: int
+    rag: CertaGateRAG,
+    results_dir: Path,
+    max_queries: int,
+    seed: int,
+    checkpoint_every: int,
+    config_tag: str = "default",
 ) -> Dict[str, Any]:
     cqa = load_conflictqa(max_samples=max_queries, seed=seed)
     items = build_temporal_override_split(cqa, max_samples=min(max_queries, 200), seed=seed)
@@ -404,7 +428,7 @@ def _evaluate_ablations(
     summary: Dict[str, Any] = {}
     for stage_name, toggles in stages.items():
         t_st = time.perf_counter()
-        ckpt = results_dir / "checkpoints" / f"ablation_{stage_name}_seed{seed}.jsonl"
+        ckpt = results_dir / "checkpoints" / f"{config_tag}_temporal_override_ablation_{stage_name}_seed{seed}.jsonl"
         recs = _run_with_checkpoint(
             ckpt,
             items,
@@ -454,6 +478,7 @@ def main() -> None:
         except Exception:
             full_report = {}
 
+    cfg_tag = Path(args.config).stem
     rag = CertaGateRAG.from_config(args.config)
     systems = _build_systems(rag, cfg)
 
@@ -479,6 +504,8 @@ def main() -> None:
             rag, systems, "hotpotqa", _load_hotpot_items,
             lambda its: _pool_passages([RAGSample(it["sample_id"], "hotpotqa", it["query"], it["passages"], it["reference_answer"]) for it in its]),
             results_dir, seeds, ckpt_every, n_boot,
+            config_tag=cfg_tag,
+            checkpoint_tag="hotpotqa_live" if args.live_web_qa else "hotpotqa",
         )
         full_report["ragtruth_detection"] = _evaluate_ragtruth_detection(rag, args.max_queries, seeds[0])
 
@@ -492,7 +519,7 @@ def main() -> None:
 
         def _load_poison(sd: int) -> List[Dict[str, Any]]:
             return build_poison_web_split(
-                load_hotpotqa(max_samples=min(args.max_queries, 100), seed=sd),
+                load_conflictqa(max_samples=min(args.max_queries, 100), seed=sd + 1000),
                 max_samples=min(args.max_queries, 100),
                 seed=sd,
             )
@@ -501,17 +528,19 @@ def main() -> None:
             rag, systems, "temporal_override", _load_temp,
             lambda its: [p for it in its for p in it["local_passages"]],
             results_dir, seeds, ckpt_every, n_boot,
+            config_tag=cfg_tag,
         )
         full_report["poison_web"] = _evaluate_benchmarks(
             rag, systems, "poison_web", _load_poison,
             lambda _: [{"doc_id": "bg_0", "title": "Archive", "text": "Unrelated background placeholder entry."}],
             results_dir, seeds, ckpt_every, n_boot,
+            config_tag=cfg_tag,
         )
 
     if args.suite in ("conflict", "all"):
         def _load_conflict_abstain(sd: int) -> List[Dict[str, Any]]:
             return build_irreconcilable_conflict_split(
-                load_conflictqa(max_samples=min(args.max_queries, 100), seed=sd),
+                load_conflictqa(max_samples=min(args.max_queries, 100), seed=sd + 2000),
                 max_samples=min(args.max_queries, 100),
                 seed=sd,
             )
@@ -520,11 +549,12 @@ def main() -> None:
             rag, systems, "irreconcilable_conflict", _load_conflict_abstain,
             lambda its: [p for it in its for p in it["local_passages"]],
             results_dir, seeds, ckpt_every, n_boot,
+            config_tag=cfg_tag,
         )
 
     if args.suite in ("ablation", "all"):
         full_report["ablations"] = _evaluate_ablations(
-            rag, results_dir, min(args.max_queries, 200), seeds[0], ckpt_every
+            rag, results_dir, min(args.max_queries, 200), seeds[0], ckpt_every, config_tag=cfg_tag
         )
 
     with open(summary_path, "w", encoding="utf-8") as f:

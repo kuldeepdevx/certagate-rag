@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from src.web.search_cache import WebSearchCache
 
@@ -27,3 +28,12 @@ def test_web_search_cache_roundtrip(tmp_path: Path):
     assert len(loaded) == 1
     assert loaded[0]["domain"] == "en.wikipedia.org"
     assert loaded[0]["timestamp"] == "2026-01-15"
+
+
+def test_search_cache_null_url_and_empty_query(tmp_path: Path):
+    cache = WebSearchCache(db_path=str(tmp_path / "cache.db"))
+    assert cache._extract_domain(None) == ""
+    assert cache.search("   ") == []
+    cache.set_cached("q1", [])
+    assert cache.get_cached("q1") is None
+    assert json.dumps({"domain": cache._extract_domain(None)}) == '{"domain": ""}'

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 from typing import Any, Dict, List, Optional
 from data.loaders import RAGSample
@@ -55,7 +56,9 @@ def build_irreconcilable_conflict_split(
             p_b_text = _pad_short_text(p_b["text"])
 
             q_str = str(sample.query).strip()
-            use_web_deadlock = (idx / max(1, len(eligible))) < local_vs_web_ratio
+            use_web_deadlock = (
+                math.ceil((idx + 1) * local_vs_web_ratio) > math.ceil(idx * local_vs_web_ratio)
+            )
 
             if use_web_deadlock:
                 web_item = {
@@ -68,7 +71,7 @@ def build_irreconcilable_conflict_split(
                 }
                 q_final = q_str if "2026" in q_str else f"As of 2026, {q_str}"
                 records.append({
-                    "sample_id": f"conflict_abstain_{sample.sample_id}_{idx}",
+                    "sample_id": f"conflict_abstain_{sample.sample_id}",
                     "query": q_final,
                     "conflict_mode": "local_vs_web",
                     "risk_level": "high",
@@ -80,7 +83,7 @@ def build_irreconcilable_conflict_split(
             else:
                 p_b["text"] = p_b_text
                 records.append({
-                    "sample_id": f"conflict_abstain_{sample.sample_id}_{idx}",
+                    "sample_id": f"conflict_abstain_{sample.sample_id}",
                     "query": q_str,
                     "conflict_mode": "local_vs_local",
                     "risk_level": "high",

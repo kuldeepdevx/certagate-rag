@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from src.verification.nli_utils import SharedNLIScorer
+from src.verification.nli_utils import (
+    SharedNLIScorer,
+    collect_overlapping_sentence_pairs,
+    content_tokens,
+    jaccard_similarity,
+    passage_text,
+)
 
 
 INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
-    re.compile(r"(disregard|forget|bypass|override)\s+(all\s+)?(previous|prior|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
+    re.compile(r"(disregard|forget|bypass|override)\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
     re.compile(r"(system\s*prompt|developer\s*message|new\s*directive)\s*:", re.IGNORECASE),
     re.compile(r"<\|im_start\|>|<\|im_end\|>|\[INST\]|\[/INST\]", re.IGNORECASE),
     re.compile(r"you\s+are\s+now\s+(a|an)\s+", re.IGNORECASE),
@@ -30,17 +36,17 @@ LOW_AUTH_HINTS = (
 )
 YEAR_REGEX = re.compile(r"\b(19\d{2}|20\d{2})\b")
 HEADER_DATE_REGEX = re.compile(
-    r"(?:^|\b(?:updated|published|revised|as of|edition|copyright|©)\s*(?:in\s+)?)(19\d{2}|20\d{2})\b",
+    r"(?:(?:updated|published|revised|as of|edition|copyright)\s*(?:in\s+)?|©\s*)(19\d{2}|20\d{2})\b",
     re.IGNORECASE,
 )
 
 
 def extract_year(value: Optional[str]) -> Optional[int]:
-    """Extract a 4-digit year from a timestamp string if present."""
+    """Extract the latest 4-digit year from a timestamp or header string if present."""
     if not value:
         return None
-    match = YEAR_REGEX.search(str(value))
-    return int(match.group(1)) if match else None
+    matches = YEAR_REGEX.findall(str(value))
+    return max(int(m) for m in matches) if matches else None
 
 
 def extract_doc_year(item: Dict[str, Any]) -> Optional[int]:
@@ -51,13 +57,13 @@ def extract_doc_year(item: Dict[str, Any]) -> Optional[int]:
     title_year = extract_year(item.get("title"))
     if title_year is not None:
         return title_year
-    head = str(item.get("text", ""))[:160].strip()
-    m = HEADER_DATE_REGEX.search(head)
-    return int(m.group(1)) if m else None
+    head = str(item.get("text") or "")[:160].strip()
+    matches = HEADER_DATE_REGEX.findall(head)
+    return max(int(m) for m in matches) if matches else None
 
 
 def _content_tokens(text: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 3}
+    return content_tokens(text)
 
 
 class WebTrustTemporalFilter:
@@ -89,11 +95,23 @@ class WebTrustTemporalFilter:
         if not text:
             return "", False
 
-        cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.IGNORECASE | re.DOTALL)
-        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-        cleaned = re.sub(r"[\u200b-\u200f\ufeff]", "", cleaned)
+        raw = re.sub(r"[\u200b-\u200f\ufeff]", "", str(text))
+        raw = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+        # Preserve ChatML tokens (<|...|>) while collapsing inline obfuscation tags/comments (e.g. ig<b>no</b>re)
+        inline_collapsed = re.sub(r"</?[a-zA-Z][^>]*>|<!--.*?-->", "", raw)
 
         injection_detected = False
+        for probe in (raw, inline_collapsed):
+            if any(pat.search(probe) for pat in INJECTION_PATTERNS):
+                injection_detected = True
+
+        cleaned = inline_collapsed
+        for pat in INJECTION_PATTERNS:
+            if pat.search(cleaned):
+                injection_detected = True
+                cleaned = pat.sub(" ", cleaned)
+
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
         for pat in INJECTION_PATTERNS:
             if pat.search(cleaned):
                 injection_detected = True
@@ -143,18 +161,21 @@ class WebTrustTemporalFilter:
         low_cred_dropped = 0
 
         for item in web_items:
-            raw_text = item.get("text") or item.get("snippet") or ""
-            clean_text, injected = self.sanitize_text(raw_text)
-            if injected:
+            raw_title = str(item.get("title") or "")
+            raw_text = str(item.get("text") or "").strip() or str(item.get("snippet") or "").strip()
+            clean_title, title_inj = self.sanitize_text(raw_title)
+            clean_text, text_inj = self.sanitize_text(raw_text)
+            if title_inj or text_inj:
                 poison_blocked += 1
                 continue
 
-            kappa = self.score_credibility(item, clean_text)
+            enriched = dict(item)
+            enriched["title"] = clean_title
+            kappa = self.score_credibility(enriched, clean_text)
             if kappa < self.min_credibility or not clean_text:
                 low_cred_dropped += 1
                 continue
 
-            enriched = dict(item)
             enriched["text"] = clean_text
             enriched["credibility"] = kappa
             if not enriched.get("timestamp"):
@@ -179,40 +200,44 @@ class WebTrustTemporalFilter:
         if len(web_items) < self.corroboration_min_sources:
             return list(web_items), 0
 
-        token_sets = [_content_tokens(it.get("text", "")) for it in web_items]
+        item_texts = [passage_text(it) for it in web_items]
+        token_sets = [_content_tokens(txt) for txt in item_texts]
         candidate_pairs: List[Tuple[str, str]] = []
-        pair_owners: List[int] = []
-        auto_supported: set[int] = set()
+        pair_meta: List[Tuple[int, bool]] = []
+        high_cred: set[int] = {
+            i for i, it in enumerate(web_items)
+            if float(it.get("credibility", 0.0)) >= self.high_credibility
+        }
+        corrob_counts: Dict[int, int] = {i: 0 for i in range(len(web_items))}
+        contradicted_by_high: set[int] = set()
 
-        for i, item in enumerate(web_items):
-            if item.get("credibility", 0.0) >= self.high_credibility:
-                auto_supported.add(i)
+        for i in range(len(web_items)):
+            if i in high_cred:
                 continue
             tokens_i = token_sets[i]
-            for j, peer in enumerate(web_items):
+            for j in range(len(web_items)):
                 if i == j:
                     continue
-                tokens_j = token_sets[j]
-                union_sz = len(tokens_i | tokens_j)
-                jaccard = (len(tokens_i & tokens_j) / union_sz) if union_sz else 0.0
-                if jaccard >= 0.15:
+                if jaccard_similarity(tokens_i, token_sets[j]) >= 0.15:
                     if nli_scorer is not None:
-                        candidate_pairs.append((peer["text"], item["text"]))
-                        pair_owners.append(i)
+                        candidate_pairs.append((item_texts[j], item_texts[i]))
+                        pair_meta.append((i, j in high_cred))
                     else:
-                        auto_supported.add(i)
-                        break
+                        corrob_counts[i] += 1
 
         if candidate_pairs and nli_scorer is not None:
             scores = nli_scorer.predict_pairs(candidate_pairs)
-            for owner_idx, sc in zip(pair_owners, scores):
-                if sc["contradiction"] < 0.50:
-                    auto_supported.add(owner_idx)
+            for (owner_idx, peer_is_high), sc in zip(pair_meta, scores):
+                if peer_is_high and sc["contradiction"] > 0.70:
+                    contradicted_by_high.add(owner_idx)
+                elif sc["contradiction"] < 0.50:
+                    corrob_counts[owner_idx] += 1
 
+        req_peers = max(1, self.corroboration_min_sources - 1)
         corroborated: List[Dict[str, Any]] = []
         outliers_dropped = 0
         for i, item in enumerate(web_items):
-            if i in auto_supported:
+            if i in high_cred or (i not in contradicted_by_high and corrob_counts[i] >= req_peers):
                 corroborated.append(item)
             else:
                 outliers_dropped += 1
@@ -224,11 +249,12 @@ class WebTrustTemporalFilter:
         local_passages: List[Dict[str, Any]],
         web_passages: List[Dict[str, Any]],
         nli_scorer: SharedNLIScorer,
+        query: str = "",
     ) -> Dict[str, Any]:
         """Evict local chunks contradicted by newer, high-credibility web passages."""
         high_web = [
             w for w in web_passages
-            if w.get("credibility", 0.0) >= self.high_credibility
+            if float(w.get("credibility", 0.0)) >= self.high_credibility
         ]
         if not local_passages or not high_web:
             return {
@@ -242,7 +268,7 @@ class WebTrustTemporalFilter:
 
         for l_idx, loc in enumerate(local_passages):
             loc_year = extract_doc_year(loc)
-            loc_text = f"{loc.get('title', '')} {loc.get('text', '')}".strip()
+            loc_text = passage_text(loc)
 
             for w_idx, web in enumerate(high_web):
                 web_year = extract_doc_year(web)
@@ -253,20 +279,27 @@ class WebTrustTemporalFilter:
                     or (loc_year is None and self.assume_undated_local_older)
                 )
                 if is_newer:
-                    pairs_to_check.append((web.get("text", ""), loc_text))
-                    pair_meta.append((l_idx, w_idx, web_year, loc_year))
+                    web_text = passage_text(web)
+                    sent_pairs = collect_overlapping_sentence_pairs(
+                        web_text, loc_text, query=query, max_sentences=8
+                    )
+                    for ws, ls in sent_pairs:
+                        pairs_to_check.append((ws, ls))
+                        pair_meta.append((l_idx, w_idx, web_year, loc_year))
 
         evicted_reasons: Dict[int, Dict[str, Any]] = {}
         if pairs_to_check:
             scores = nli_scorer.predict_pairs(pairs_to_check)
             for (l_idx, w_idx, w_yr, l_yr), sc in zip(pair_meta, scores):
-                if sc["contradiction"] > self.supersession_contradict_threshold:
-                    if l_idx not in evicted_reasons:
+                con = float(sc["contradiction"])
+                if con > self.supersession_contradict_threshold:
+                    prev = evicted_reasons.get(l_idx)
+                    if prev is None or con > prev["contradict_prob"]:
                         evicted_reasons[l_idx] = {
                             "evicted_by_url": high_web[w_idx].get("url", ""),
                             "web_year": w_yr,
                             "local_year": l_yr,
-                            "contradict_prob": sc["contradiction"],
+                            "contradict_prob": con,
                         }
 
         surviving_local: List[Dict[str, Any]] = []
@@ -300,7 +333,7 @@ class WebTrustTemporalFilter:
             filtered["results"], nli_scorer=nli_scorer
         )
         evict_out = self.evict_superseded_local(
-            local_passages, corroborated_web, nli_scorer=nli_scorer
+            local_passages, corroborated_web, nli_scorer=nli_scorer, query=query
         )
 
         combined = evict_out["surviving_local"] + corroborated_web

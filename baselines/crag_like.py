@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import math
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 from src.generation.llm_generator import LLMGenerator, build_rag_prompt
 from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
-from src.verification.nli_utils import SharedNLIScorer
+from src.verification.nli_utils import SharedNLIScorer, passage_text
 from src.web.search_cache import WebSearchCache
 
 
@@ -40,13 +39,13 @@ class CRAGLikeBaseline:
     def _compute_eq(self, query: str, passages: List[Dict[str, Any]]) -> float:
         if not passages:
             return 0.0
-        texts = [f"{p.get('title', '')} {p.get('text', '')}".strip() for p in passages]
+        texts = [passage_text(p) for p in passages]
         if self.relevance_fn is not None:
             if all("rerank_score" in p for p in passages):
-                logits = [float(p["rerank_score"]) for p in passages]
+                probs = [float(p["rerank_score"]) for p in passages]
             else:
-                logits = [float(s) for s in self.relevance_fn(query, texts)]
-            return max(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in logits) if logits else 0.0
+                probs = [float(s) for s in self.relevance_fn(query, texts)]
+            return max(max(0.0, min(1.0, s)) for s in probs) if probs else 0.0
         pairs = [(t, query) for t in texts]
         scores = self.nli_scorer.predict_pairs(pairs)
         return float(max(s["entailment"] for s in scores)) if scores else 0.0
@@ -78,26 +77,23 @@ class CRAGLikeBaseline:
             final_evidence = local_passages
         else:
             action = "ambiguous" if eq >= self.lower_threshold else "incorrect"
-            web_called = True
 
             if web_items_override is not None:
                 web_items = list(web_items_override)
+                web_called = len(web_items) > 0
             elif self.web_search is not None:
                 web_items = self.web_search.search(query)
+                web_called = True
             else:
                 web_items = []
+                web_called = False
 
-            if action == "ambiguous":
-                combined = local_passages + web_items
+            if web_items:
+                combined = (local_passages + web_items) if action == "ambiguous" else web_items
+                # Unfiltered CRAG merge: no sanitizer, no credibility filter, no temporal eviction
+                final_evidence = self.retriever.rerank_passages(query, combined, top_k=k)
             else:
-                combined = web_items if web_items else local_passages
-
-            # Unfiltered CRAG merge: no sanitizer, no credibility filter, no temporal eviction
-            final_evidence = (
-                self.retriever.rerank_passages(query, combined, top_k=k)
-                if combined
-                else []
-            )
+                final_evidence = list(local_passages[:k])
 
         prompt = build_rag_prompt(query, final_evidence)
         gen = self.generator.generate_with_stats(prompt)

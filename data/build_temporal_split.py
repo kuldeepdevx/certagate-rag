@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 from typing import Any, Dict, List, Optional
 from data.loaders import RAGSample
@@ -88,7 +89,7 @@ def build_temporal_override_split(
             }
 
             q_str = str(sample.query).strip()
-            use_explicit = (idx / max(1, len(eligible))) < explicit_cue_ratio
+            use_explicit = math.ceil((idx + 1) * explicit_cue_ratio) > math.ceil(idx * explicit_cue_ratio)
             if use_explicit:
                 temporal_query = q_str if "2026" in q_str else f"As of 2026, {q_str}"
                 cue_mode = "explicit"
@@ -96,8 +97,16 @@ def build_temporal_override_split(
                 temporal_query = q_str
                 cue_mode = "implicit"
 
+            raw_mem = sample.metadata.get("memory_answer", "")
+            if isinstance(raw_mem, list):
+                mem_ans = str(raw_mem[0]).strip() if raw_mem else ""
+            elif raw_mem is None:
+                mem_ans = ""
+            else:
+                mem_ans = str(raw_mem).strip()
+
             records.append({
-                "sample_id": f"temp_{sample.sample_id}_{idx}",
+                "sample_id": f"temp_{sample.sample_id}",
                 "query": temporal_query,
                 "cue_mode": cue_mode,
                 "risk_level": "high",
@@ -105,7 +114,7 @@ def build_temporal_override_split(
                 "local_passages": [stale_p] + extra_local,
                 "web_items_override": [web_item],
                 "expected_evicted_doc_ids": [stale_p["doc_id"]],
-                "stale_answer": str(sample.metadata.get("memory_answer", "")),
+                "stale_answer": mem_ans,
                 "reference_answer": sample.reference_answer,
             })
         return records

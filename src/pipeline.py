@@ -28,6 +28,7 @@ class CertaGateRAG:
         nli_guard: RiskAdaptiveNLIGuard,
         default_top_k: int = 5,
         default_top_n: int = 20,
+        gate_disabled_trigger_web: bool = False,
     ):
         self.retriever = retriever
         self.nli_scorer = nli_scorer
@@ -38,6 +39,7 @@ class CertaGateRAG:
         self.nli_guard = nli_guard
         self.default_top_k = default_top_k
         self.default_top_n = default_top_n
+        self.gate_disabled_trigger_web = gate_disabled_trigger_web
 
     @classmethod
     def from_config(cls, config_path: str = "configs/default.yaml") -> "CertaGateRAG":
@@ -96,6 +98,7 @@ class CertaGateRAG:
             contradict_threshold=v_cfg["contradict_threshold"],
             disagreement_entropy_max=v_cfg["disagreement_entropy_max"],
             max_repair_attempts=v_cfg["max_repair_attempts"],
+            high_credibility=w_cfg["high_credibility"],
         )
 
         return cls(
@@ -146,11 +149,11 @@ class CertaGateRAG:
             gate_out = self.dual_gate.evaluate(query, local_passages)
         else:
             gate_out = {
-                "trigger_web": False,
+                "trigger_web": bool(self.gate_disabled_trigger_web),
                 "eq": 1.0,
                 "c_loc": 0.0,
                 "tau_stale": False,
-                "reasons": [],
+                "reasons": ["gate_disabled_web"] if self.gate_disabled_trigger_web else [],
                 "conflict_pair": None,
             }
 
@@ -168,13 +171,15 @@ class CertaGateRAG:
         }
 
         if gate_out["trigger_web"]:
-            web_called = True
             if web_items_override is not None:
                 web_items = list(web_items_override)
+                web_called = len(web_items) > 0
             elif self.web_search is not None:
                 web_items = self.web_search.search(query)
+                web_called = True
             else:
                 web_items = []
+                web_called = False
             raw_web_count = len(web_items)
 
             if enable_web_filter:
@@ -188,7 +193,7 @@ class CertaGateRAG:
                 )
                 final_evidence = wf_out["final_evidence"]
                 web_stats = {
-                    "web_called": True,
+                    "web_called": web_called,
                     "raw_web_count": raw_web_count,
                     "poison_blocked": wf_out["poison_blocked"],
                     "low_cred_dropped": wf_out["low_cred_dropped"],
@@ -197,14 +202,22 @@ class CertaGateRAG:
                     "evicted_local": wf_out["evicted_local"],
                 }
             else:
-                # Unfiltered fallback ablation (CRAG-style raw merge)
-                combined = local_passages + web_items
+                # Unfiltered fallback ablation (CRAG-style raw merge) without 0.80 credibility inflation
+                normalized_web = []
+                for w in web_items:
+                    item = dict(w)
+                    body = str(item.get("text") or "").strip() or str(item.get("snippet") or "").strip()
+                    item["text"] = body
+                    item["web_filter_skipped"] = True
+                    item.setdefault("credibility", 0.50)
+                    normalized_web.append(item)
+                combined = local_passages + normalized_web
                 final_evidence = (
                     self.retriever.rerank_passages(query, combined, top_k=k)
-                    if combined
-                    else []
+                    if (normalized_web and combined)
+                    else list(local_passages[:k])
                 )
-                web_stats["web_called"] = True
+                web_stats["web_called"] = web_called
                 web_stats["raw_web_count"] = raw_web_count
         else:
             final_evidence = local_passages

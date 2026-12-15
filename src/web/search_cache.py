@@ -13,10 +13,16 @@ from urllib.parse import urlparse
 class WebSearchCache:
     """SQLite-backed free web search and clean-text extractor (ddgs + trafilatura)."""
 
-    def __init__(self, db_path: str = "data/cache/web_cache.db", max_results: int = 5):
+    def __init__(
+        self,
+        db_path: str = "data/cache/web_cache.db",
+        max_results: int = 5,
+        ttl_sec: float = 7 * 86400.0,
+    ):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.max_results = max_results
+        self.ttl_sec = ttl_sec
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -35,19 +41,43 @@ class WebSearchCache:
                     """
                 )
 
-    def get_cached(self, query: str) -> Optional[List[Dict[str, Any]]]:
-        norm_q = query.strip().lower()
+    def _cache_key(self, query: str, fetch_full_text: Optional[bool] = None) -> str:
+        norm = " ".join(query.strip().lower().split())
+        if fetch_full_text is None:
+            return norm
+        return f"{norm}||k={self.max_results}||full={int(fetch_full_text)}"
+
+    def get_cached(self, query: str, fetch_full_text: Optional[bool] = None) -> Optional[List[Dict[str, Any]]]:
+        key = self._cache_key(query, fetch_full_text=fetch_full_text)
+        if not key:
+            return None
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT results_json FROM search_cache WHERE query = ?",
-                (norm_q,),
+                "SELECT results_json, created_at FROM search_cache WHERE query = ?",
+                (key,),
             ).fetchone()
+            if row is None and fetch_full_text is not None:
+                row = conn.execute(
+                    "SELECT results_json, created_at FROM search_cache WHERE query = ?",
+                    (self._cache_key(query, fetch_full_text=None),),
+                ).fetchone()
         if row is None:
             return None
-        return json.loads(row[0])
+        results_json, created_at = row[0], float(row[1])
+        if self.ttl_sec > 0 and (time.time() - created_at) > self.ttl_sec:
+            return None
+        parsed = json.loads(results_json)
+        return parsed if parsed else None
 
-    def set_cached(self, query: str, results: List[Dict[str, Any]]) -> None:
-        norm_q = query.strip().lower()
+    def set_cached(
+        self,
+        query: str,
+        results: List[Dict[str, Any]],
+        fetch_full_text: Optional[bool] = None,
+    ) -> None:
+        if not results or not query.strip():
+            return
+        key = self._cache_key(query, fetch_full_text=fetch_full_text)
         with closing(self._connect()) as conn:
             with conn:
                 conn.execute(
@@ -55,13 +85,16 @@ class WebSearchCache:
                     INSERT OR REPLACE INTO search_cache (query, results_json, created_at)
                     VALUES (?, ?, ?)
                     """,
-                    (norm_q, json.dumps(results), time.time()),
+                    (key, json.dumps(results), time.time()),
                 )
 
     @staticmethod
-    def _extract_domain(url: str) -> str:
+    def _extract_domain(url: Any) -> str:
         try:
-            return urlparse(url).netloc.lower()
+            url_str = str(url or "").strip()
+            if not url_str:
+                return ""
+            return str(urlparse(url_str).netloc or "").lower()
         except Exception:
             return ""
 
@@ -83,10 +116,10 @@ class WebSearchCache:
         future = executor.submit(_download_and_extract)
         try:
             res = future.result(timeout=timeout_sec)
-            executor.shutdown(wait=False)
+            executor.shutdown(wait=False, cancel_futures=True)
             return res
         except (FuturesTimeoutError, Exception):
-            executor.shutdown(wait=False)
+            executor.shutdown(wait=False, cancel_futures=True)
             return "", None
 
     def search(
@@ -97,7 +130,9 @@ class WebSearchCache:
         max_retries: int = 2,
     ) -> List[Dict[str, Any]]:
         """Return cached web results or fetch fresh ones via ddgs with backoff."""
-        cached = self.get_cached(query)
+        if not query or not query.strip():
+            return []
+        cached = self.get_cached(query, fetch_full_text=fetch_full_text)
         if cached is not None:
             return cached
 
@@ -117,9 +152,9 @@ class WebSearchCache:
 
         raw_results: List[Dict[str, Any]] = []
         for item in raw_items:
-            url = item.get("href", "")
-            snippet = item.get("body", "")
-            title = item.get("title", "")
+            url = str(item.get("href") or "").strip()
+            snippet = str(item.get("body") or "")
+            title = str(item.get("title") or "")
             full_text, pub_date = ("", None)
             if fetch_full_text and url:
                 full_text, pub_date = self._fetch_clean_page(url)
@@ -136,6 +171,6 @@ class WebSearchCache:
                 "source": "web_ddgs",
             })
 
-        if search_succeeded:
-            self.set_cached(query, raw_results)
+        if search_succeeded and raw_results:
+            self.set_cached(query, raw_results, fetch_full_text=fetch_full_text)
         return raw_results

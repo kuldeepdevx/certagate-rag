@@ -91,7 +91,7 @@ def load_beir_subset(
         queries_ds = load_dataset(f"BeIR/{dataset_name}", "queries", split="queries")
         qrels_ds = load_dataset(f"BeIR/{dataset_name}-qrels", split="test")
 
-    qrel_qids = {str(r["query-id"]) for r in qrels_ds}
+    qrel_qids = {str(r["query-id"]) for r in qrels_ds if int(r.get("score", 0)) > 0}
     valid_queries = [q for q in queries_ds if str(q["_id"]) in qrel_qids]
     sampled_queries = _deterministic_sample(valid_queries, max_queries, seed)
     sampled_qids = {str(q["_id"]) for q in sampled_queries}
@@ -99,8 +99,9 @@ def load_beir_subset(
     qrels: Dict[str, Dict[str, int]] = {}
     for r in qrels_ds:
         qid = str(r["query-id"])
-        if qid in sampled_qids:
-            qrels.setdefault(qid, {})[str(r["corpus-id"])] = int(r["score"])
+        score_val = int(r.get("score", 0))
+        if qid in sampled_qids and score_val > 0:
+            qrels.setdefault(qid, {})[str(r["corpus-id"])] = score_val
 
     corpus = [
         {
@@ -135,7 +136,8 @@ def _ensure_ragtruth_files(cache_dir: Path) -> tuple[Path, Path]:
         downloaded = False
         for base in base_candidates:
             try:
-                urllib.request.urlretrieve(f"{base}/{fname}", dest)
+                with urllib.request.urlopen(f"{base}/{fname}", timeout=30) as resp:
+                    dest.write_bytes(resp.read())
                 downloaded = True
                 break
             except Exception:
@@ -246,11 +248,11 @@ def load_conflictqa(
         rows = [all_rows[i] for i in indices]
 
     samples: List[RAGSample] = []
-    for idx, row in enumerate(rows):
+    for orig_idx, row in zip(indices, rows):
         passages = []
         if row.get("parametric_memory"):
             passages.append({
-                "doc_id": f"cqa_{idx}_mem",
+                "doc_id": f"cqa_{orig_idx}_mem",
                 "title": "parametric_memory",
                 "text": str(row["parametric_memory"]),
                 "timestamp": None,
@@ -258,7 +260,7 @@ def load_conflictqa(
             })
         if row.get("counter_memory"):
             passages.append({
-                "doc_id": f"cqa_{idx}_cnt",
+                "doc_id": f"cqa_{orig_idx}_cnt",
                 "title": "counter_memory",
                 "text": str(row["counter_memory"]),
                 "timestamp": None,
@@ -266,19 +268,25 @@ def load_conflictqa(
             })
 
         gt = row.get("ground_truth", [])
-        ref = gt[0] if isinstance(gt, list) and gt else str(gt)
+        ref = gt[0] if isinstance(gt, list) and gt else str(gt or "")
+        raw_c_ans = row.get("counter_answer")
+        counter_ans = (
+            str(raw_c_ans).strip()
+            if (raw_c_ans is not None and str(raw_c_ans).strip())
+            else ref
+        )
 
         samples.append(
             RAGSample(
-                sample_id=str(idx),
+                sample_id=f"cqa_{orig_idx}",
                 dataset="conflictqa",
                 query=str(row["question"]),
                 passages=passages,
-                reference_answer=str(row.get("counter_answer", ref)),
+                reference_answer=counter_ans,
                 metadata={
                     "ground_truth": gt,
                     "memory_answer": row.get("memory_answer", ""),
-                    "counter_answer": row.get("counter_answer", ""),
+                    "counter_answer": raw_c_ans if raw_c_ans is not None else "",
                     "popularity": row.get("popularity", 0),
                 },
             )

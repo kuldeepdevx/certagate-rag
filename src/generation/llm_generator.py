@@ -6,6 +6,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+ORPHAN_THINK_END_RE = re.compile(r"^.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _clean_generated_text(raw_text: str) -> str:
+    """Strip complete, truncated, or prefilled <think> reasoning blocks."""
+    cleaned = THINK_BLOCK_RE.sub("", str(raw_text or ""))
+    cleaned = UNCLOSED_THINK_RE.sub("", cleaned)
+    cleaned = ORPHAN_THINK_END_RE.sub("", cleaned)
+    return cleaned.strip()
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a precise, evidence-grounded assistant. Answer directly with the exact "
@@ -15,30 +25,51 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
-def format_evidence_block(evidence: List[Dict[str, Any]], max_chars_per_doc: int = 1200) -> str:
-    """Format retrieved local and web passages with provenance tags."""
+def format_evidence_block(
+    evidence: List[Dict[str, Any]],
+    max_chars_per_doc: int = 1200,
+    max_total_chars: int = 9000,
+) -> str:
+    """Format retrieved local and web passages with provenance tags within a char budget."""
     if not evidence:
         return "No evidence passages available."
 
     lines: List[str] = []
+    remaining = max(500, max_total_chars)
     for idx, item in enumerate(evidence):
-        src = str(item.get("source", "")).lower()
+        if remaining <= 0:
+            break
+        src = str(item.get("source") or "").lower()
         if src.startswith("web") or item.get("domain"):
             domain = item.get("domain") or src or "web"
             ts = item.get("timestamp") or "undated"
             tag = f"[Web: {domain}, {ts}]"
         else:
             tag = f"[Local #{idx + 1}]"
-        title = str(item.get("title", "")).strip()
-        text = str(item.get("text", "")).strip()[:max_chars_per_doc]
+        title = str(item.get("title") or "").strip()
         header = f"{tag} ({title})" if title else tag
-        lines.append(f"{header}: {text}")
+        doc_budget = min(max_chars_per_doc, max(0, remaining - len(header) - 4))
+        if doc_budget <= 0:
+            break
+        text = str(item.get("text") or "").strip()[:doc_budget]
+        entry = f"{header}: {text}"
+        lines.append(entry)
+        remaining -= len(entry) + 2
     return "\n\n".join(lines)
 
 
-def build_rag_prompt(query: str, evidence: List[Dict[str, Any]]) -> str:
-    """Construct standard grounded RAG prompt shared across baselines and CertaGate-RAG."""
-    ev_block = format_evidence_block(evidence)
+def build_rag_prompt(
+    query: str,
+    evidence: List[Dict[str, Any]],
+    max_chars_per_doc: int = 1200,
+    max_total_chars: int = 9000,
+) -> str:
+    """Construct standard grounded RAG prompt with bounded evidence so Question is never truncated."""
+    ev_block = format_evidence_block(
+        evidence,
+        max_chars_per_doc=max_chars_per_doc,
+        max_total_chars=max_total_chars,
+    )
     return (
         f"Evidence Passages:\n{ev_block}\n\n"
         f"Question: {query}\n\n"
@@ -140,7 +171,7 @@ class LLMGenerator:
 
         if self._generate_fn is not None:
             raw_text = str(self._generate_fn(prompt))
-            clean_text = THINK_BLOCK_RE.sub("", raw_text).strip()
+            clean_text = _clean_generated_text(raw_text)
             p_tok = len(prompt.split())
             c_tok = len(clean_text.split())
             return {
@@ -178,7 +209,7 @@ class LLMGenerator:
         new_ids = output_ids[0][prompt_tokens:]
         completion_tokens = int(new_ids.shape[-1])
         raw_text = self._tokenizer.decode(new_ids, skip_special_tokens=True)
-        clean_text = THINK_BLOCK_RE.sub("", raw_text).strip()
+        clean_text = _clean_generated_text(raw_text)
 
         del inputs, output_ids
 

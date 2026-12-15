@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import inspect
 import math
 import re
 from typing import Any, Callable, Dict, List, Optional
 import numpy as np
+from src.verification.nli_utils import passage_text
 
 
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[._\-][A-Za-z0-9]+)*")
 
 
 def _tokenize(text: str) -> List[str]:
-    return re.findall(r"[A-Za-z0-9_.\-]+", text.lower())
+    return _TOKEN_RE.findall(text.lower())
 
 
 def _sigmoid(x: float) -> float:
@@ -61,6 +64,8 @@ class AdaptiveHybridRetriever:
         self._faiss_index = None
 
     def _get_embeddings(self, texts: List[str], is_query: bool = False) -> np.ndarray:
+        if not texts:
+            return np.empty((0, 0), dtype=np.float32)
         if self._embed_fn is not None:
             vecs = np.asarray(self._embed_fn(texts), dtype=np.float32)
         else:
@@ -85,11 +90,14 @@ class AdaptiveHybridRetriever:
                 convert_to_numpy=True,
             ).astype(np.float32)
 
+        vecs = np.atleast_2d(vecs)
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
         norms = np.where(norms < 1e-9, 1.0, norms)
         return (vecs / norms).astype(np.float32)
 
     def _score_rerank(self, query: str, texts: List[str]) -> List[float]:
+        if not texts:
+            return []
         if self._rerank_fn is not None:
             return [float(s) for s in self._rerank_fn(query, texts)]
         if self._reranker is None:
@@ -97,11 +105,16 @@ class AdaptiveHybridRetriever:
             from sentence_transformers import CrossEncoder
 
             device = "cuda:0" if torch.cuda.is_available() else "cpu"
-            self._reranker = CrossEncoder(
-                self.reranker_id,
-                max_length=self.reranker_max_length,
-                device=device,
-            )
+            ce_kwargs: Dict[str, Any] = {
+                "max_length": self.reranker_max_length,
+                "device": device,
+            }
+            init_params = inspect.signature(CrossEncoder.__init__).parameters
+            if "activation_fn" in init_params:
+                ce_kwargs["activation_fn"] = torch.nn.Sigmoid()
+            elif "default_activation_function" in init_params:
+                ce_kwargs["default_activation_function"] = torch.nn.Sigmoid()
+            self._reranker = CrossEncoder(self.reranker_id, **ce_kwargs)
             if torch.cuda.is_available():
                 self._reranker.model.half()
         pairs = [(query, t) for t in texts]
@@ -120,10 +133,7 @@ class AdaptiveHybridRetriever:
         from rank_bm25 import BM25Okapi
         import faiss
 
-        full_texts = [
-            f"{p.get('title', '')} {p.get('text', '')}".strip()
-            for p in self.passages
-        ]
+        full_texts = [passage_text(p) for p in self.passages]
         tokenized = [_tokenize(t) for t in full_texts]
         self._bm25 = BM25Okapi(tokenized)
 
@@ -135,7 +145,7 @@ class AdaptiveHybridRetriever:
 
     def compute_lexical_specificity(self, query: str) -> float:
         """Compute unsupervised lambda(q) in [0, 1] from IDF and entity/code density."""
-        raw_tokens = re.findall(r"[A-Za-z0-9_.\-]+", query)
+        raw_tokens = _TOKEN_RE.findall(query)
         if not raw_tokens:
             return 0.0
 
@@ -165,9 +175,9 @@ class AdaptiveHybridRetriever:
         top_k: int = 5,
     ) -> List[Dict[str, Any]]:
         """Jointly rerank any list of passages (used in Stage 0 and Function 2)."""
-        if not passages:
+        if not passages or top_k <= 0:
             return []
-        texts = [f"{p.get('title', '')} {p.get('text', '')}".strip() for p in passages]
+        texts = [passage_text(p) for p in passages]
         scores = self._score_rerank(query, texts)
         ranked = sorted(zip(passages, scores), key=lambda x: x[1], reverse=True)
         out: List[Dict[str, Any]] = []
@@ -186,7 +196,7 @@ class AdaptiveHybridRetriever:
         force_rerank: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Run adaptive hybrid search with margin-gated cross-encoder reranking."""
-        if not self.passages or self._bm25 is None or self._faiss_index is None:
+        if not self.passages or self._bm25 is None or self._faiss_index is None or top_k <= 0:
             return {
                 "results": [],
                 "alpha": 0.5,
@@ -194,6 +204,8 @@ class AdaptiveHybridRetriever:
                 "reranker_used": False,
                 "margin": 0.0,
             }
+
+        top_n_candidates = max(1, top_n_candidates)
 
         n_docs = len(self.passages)
         pool_k = min(n_docs, max(top_n_candidates * 5, 100))

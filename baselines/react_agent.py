@@ -13,34 +13,36 @@ REACT_SYSTEM_PROMPT = (
     "You are a ReAct RAG agent. At each step, respond using EXACTLY:\n"
     "Thought: <brief reasoning>\n"
     "Action: LOCAL_SEARCH[<query>] OR WEB_SEARCH[<query>] OR FINISH[<final answer>]\n"
-    "Use FINISH[...] once you have enough evidence to answer the question."
+    "Once you have enough evidence, use FINISH[<concise answer>] with ONLY the exact short answer "
+    "(name, date, yes/no, or 1 concise sentence) followed by inline citations like [Local #1] or [Web: domain, date]."
 )
 
-LOCAL_OR_WEB_RE = re.compile(
-    r"Action:\s*(LOCAL_SEARCH|WEB_SEARCH)\s*\[([^\n]+)\]",
-    re.IGNORECASE,
-)
-FINISH_RE = re.compile(r"Action:\s*FINISH\s*\[(.*)\]", re.IGNORECASE | re.DOTALL)
+_ACTION_HEAD_RE = re.compile(r"Action:\s*(LOCAL_SEARCH|WEB_SEARCH|FINISH)\s*\[", re.IGNORECASE)
+_STOP_AFTER_FINISH_RE = re.compile(r"\n\s*(?:Thought|Observation|Action)\s*:", re.IGNORECASE)
 FINAL_ANSWER_RE = re.compile(r"Final\s*Answer\s*:\s*(.*)", re.IGNORECASE | re.DOTALL)
 
 
 def _parse_react_action(text: str) -> Tuple[str, str]:
-    """Parse Thought/Action LLM output safely even if FINISH contains citation brackets."""
-    finish_m = FINISH_RE.search(text)
-    if finish_m:
-        return "FINISH", finish_m.group(1).strip()
+    """Parse first Action/Final-Answer deterministically, preserving nested citation brackets."""
+    head_m = _ACTION_HEAD_RE.search(text)
+    if head_m:
+        action = head_m.group(1).upper()
+        tail = text[head_m.end():]
+        if action in ("LOCAL_SEARCH", "WEB_SEARCH"):
+            first_line = tail.splitlines()[0].strip() if tail else ""
+            if "]" in first_line:
+                first_line = first_line[: first_line.rfind("]")].strip()
+            return action, first_line
+
+        stop_m = _STOP_AFTER_FINISH_RE.search(tail)
+        span = (tail[: stop_m.start()] if stop_m else tail).strip()
+        if span.count("]") > span.count("["):
+            span = re.sub(r"\][\s.]*$", "", span).strip()
+        return "FINISH", span
 
     fa_m = FINAL_ANSWER_RE.search(text)
     if fa_m:
         return "FINISH", fa_m.group(1).strip()
-
-    tool_m = LOCAL_OR_WEB_RE.search(text)
-    if tool_m:
-        action = tool_m.group(1).upper()
-        arg = tool_m.group(2).strip()
-        if arg.endswith("]"):
-            arg = arg[:-1].strip()
-        return action, arg
 
     return "INVALID", text.strip()
 
@@ -111,39 +113,42 @@ class ReActRAGBaseline:
             if action == "LOCAL_SEARCH":
                 ret_out = self.retriever.retrieve(
                     query=tool_query,
-                    top_k=min(3, k),
+                    top_k=k,
                     top_n_candidates=n_cand,
                     alpha_override=0.5,
                     force_rerank=True,
                 )
                 found = ret_out["results"]
                 _add_evidence(found)
-                obs = format_evidence_block(found)
+                obs = format_evidence_block(found, max_chars_per_doc=800, max_total_chars=3000)
                 scratchpad.append(f"Observation (LOCAL_SEARCH):\n{obs}")
             elif action == "WEB_SEARCH":
-                web_called = True
                 if web_items_override is not None:
                     found = list(web_items_override)[:k]
+                    if len(web_items_override) > 0:
+                        web_called = True
                 elif self.web_search is not None:
                     found = self.web_search.search(tool_query)[:k]
+                    web_called = True
                 else:
                     found = []
                 _add_evidence(found)
-                obs = format_evidence_block(found)
+                obs = format_evidence_block(found, max_chars_per_doc=800, max_total_chars=3000)
                 scratchpad.append(f"Observation (WEB_SEARCH):\n{obs}")
             else:
                 scratchpad.append(
                     "Observation: Invalid action format. Use LOCAL_SEARCH[q], WEB_SEARCH[q], or FINISH[answer]."
                 )
 
+        recent_evidence = collected_evidence[-k:] if collected_evidence else []
         if not final_answer:
             # Force concise grounded answer if max_steps reached without FINISH
-            if not collected_evidence:
+            if not recent_evidence:
                 ret_out = self.retriever.retrieve(
                     query=query, top_k=k, top_n_candidates=n_cand, alpha_override=0.5, force_rerank=True
                 )
-                collected_evidence = ret_out["results"]
-            synth_prompt = build_rag_prompt(query, collected_evidence[:k])
+                recent_evidence = ret_out["results"]
+            synth_prompt = build_rag_prompt(query, recent_evidence)
             gen = self.generator.generate_with_stats(synth_prompt)
             token_usage["prompt_tokens"] += gen["prompt_tokens"]
             token_usage["completion_tokens"] += gen["completion_tokens"]
@@ -156,7 +161,7 @@ class ReActRAGBaseline:
             "query": query,
             "status": "answered",
             "answer": final_answer,
-            "evidence": collected_evidence[:k],
+            "evidence": recent_evidence,
             "web_called": web_called,
             "repair_attempted": False,
             "steps_taken": steps_taken,

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-from src.verification.nli_utils import SharedNLIScorer
-from src.web.sanitizer_filter import YEAR_REGEX, extract_doc_year
+from src.verification.nli_utils import (
+    SharedNLIScorer,
+    collect_overlapping_sentence_pairs,
+    content_tokens,
+    jaccard_similarity,
+    passage_text,
+)
+from src.web.sanitizer_filter import YEAR_REGEX, extract_year
 
 
 DEFAULT_TEMPORAL_CUES = (
@@ -30,11 +35,13 @@ class DualSufficiencyGate:
         local_conflict_threshold: float = 0.70,
         temporal_cues: Optional[Sequence[str]] = None,
         relevance_fn: Optional[Callable[[str, List[str]], List[float]]] = None,
+        stale_cutoff_year: int = 2022,
     ):
         self.nli = nli_scorer
         self.coverage_threshold = coverage_threshold
         self.local_conflict_threshold = local_conflict_threshold
         self.relevance_fn = relevance_fn
+        self.stale_cutoff_year = stale_cutoff_year
         cues = temporal_cues if temporal_cues is not None else DEFAULT_TEMPORAL_CUES
         self._temporal_patterns = [
             re.compile(rf"\b{re.escape(str(c).lower())}\b") for c in cues
@@ -46,22 +53,27 @@ class DualSufficiencyGate:
 
     @staticmethod
     def has_archive_staleness(query: str, local_passages: List[Dict[str, Any]], stale_cutoff_year: int = 2022) -> bool:
-        """Detect old archive top-1 local chunks (<= 2022) unless query asks about an explicit past year."""
+        """Detect explicitly timestamped stale local chunks (<= 2022) unless query targets a past year."""
         if not local_passages:
             return False
         past_years = [int(y) for y in YEAR_REGEX.findall(query) if int(y) <= stale_cutoff_year]
         if past_years:
             return False
-        top_year = extract_doc_year(local_passages[0])
-        return top_year is not None and top_year <= stale_cutoff_year
+        for p in local_passages[:3]:
+            ts_year = extract_year(p.get("timestamp"))
+            if ts_year is not None and ts_year <= stale_cutoff_year:
+                return True
+        return False
 
     @staticmethod
     def _passage_text(p: Dict[str, Any]) -> str:
-        return f"{p.get('title', '')} {p.get('text', '')}".strip()
+        return passage_text(p)
 
     def evaluate(self, query: str, local_passages: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Decide whether to trigger web fallback and record diagnostic signals."""
-        tau_stale = self.has_temporal_cue(query) or self.has_archive_staleness(query, local_passages)
+        tau_stale = self.has_temporal_cue(query) or self.has_archive_staleness(
+            query, local_passages, stale_cutoff_year=self.stale_cutoff_year
+        )
 
         if not local_passages:
             reasons = ["insufficient_coverage"]
@@ -79,32 +91,39 @@ class DualSufficiencyGate:
         texts = [self._passage_text(p) for p in local_passages]
         if self.relevance_fn is not None:
             if all("rerank_score" in p for p in local_passages):
-                logits = [float(p["rerank_score"]) for p in local_passages]
+                probs = [float(p["rerank_score"]) for p in local_passages]
             else:
-                logits = [float(s) for s in self.relevance_fn(query, texts)]
-            eq = max(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in logits) if logits else 0.0
+                probs = [float(s) for s in self.relevance_fn(query, texts)]
+            eq = max(max(0.0, min(1.0, s)) for s in probs) if probs else 0.0
         else:
             cov_pairs: List[Tuple[str, str]] = [(t, query) for t in texts]
             cov_scores = self.nli.predict_pairs(cov_pairs)
             eq = max(s["entailment"] for s in cov_scores) if cov_scores else 0.0
 
-        # Bidirectional pairwise contradiction check over top-3 local chunks
+        # Bidirectional sentence-level contradiction over overlapping top-3 local chunks
         top3 = texts[:3]
-        pair_indices: List[Tuple[int, int]] = []
+        top3_toks = [content_tokens(t) for t in top3]
+        pair_meta: List[Tuple[int, int]] = []
         conflict_pairs: List[Tuple[str, str]] = []
         for i in range(len(top3)):
-            for j in range(len(top3)):
-                if i != j:
-                    pair_indices.append((i, j))
-                    conflict_pairs.append((top3[i], top3[j]))
+            for j in range(i + 1, len(top3)):
+                if jaccard_similarity(top3_toks[i], top3_toks[j]) < 0.16:
+                    continue
+                for sa, sb in collect_overlapping_sentence_pairs(top3[i], top3[j], query=query, max_sentences=8):
+                    pair_meta.append((i, j))
+                    conflict_pairs.append((sa, sb))
+                    conflict_pairs.append((sb, sa))
 
         c_loc = 0.0
         best_conflict_pair: Optional[Tuple[int, int]] = None
         if conflict_pairs:
             conf_scores = self.nli.predict_pairs(conflict_pairs)
-            for (i, j), sc in zip(pair_indices, conf_scores):
-                if sc["contradiction"] > c_loc:
-                    c_loc = sc["contradiction"]
+            for idx, (i, j) in enumerate(pair_meta):
+                con_fwd = conf_scores[2 * idx]["contradiction"]
+                con_rev = conf_scores[2 * idx + 1]["contradiction"]
+                bi_con = min(con_fwd, con_rev)
+                if bi_con > c_loc:
+                    c_loc = bi_con
                     best_conflict_pair = (i, j)
 
         reasons: List[str] = []

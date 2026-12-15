@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.generation.llm_generator import LLMGenerator, build_rag_prompt
 from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
-from src.verification.nli_utils import SharedNLIScorer
-from src.verification.risk_nli_guard import _contextualize_claim, split_sentences
+from src.verification.nli_utils import SharedNLIScorer, passage_text
+from src.verification.risk_nli_guard import (
+    _contextualize_claim,
+    _expand_passage_chunks,
+    split_sentences,
+)
 
 
 class D2RStyleBaseline:
@@ -38,13 +41,13 @@ class D2RStyleBaseline:
     def _compute_eq(self, query: str, passages: List[Dict[str, Any]]) -> float:
         if not passages:
             return 0.0
-        texts = [f"{p.get('title', '')} {p.get('text', '')}".strip() for p in passages]
+        texts = [passage_text(p) for p in passages]
         if self.relevance_fn is not None:
             if all("rerank_score" in p for p in passages):
-                logits = [float(p["rerank_score"]) for p in passages]
+                probs = [float(p["rerank_score"]) for p in passages]
             else:
-                logits = [float(s) for s in self.relevance_fn(query, texts)]
-            return max(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in logits) if logits else 0.0
+                probs = [float(s) for s in self.relevance_fn(query, texts)]
+            return max(max(0.0, min(1.0, s)) for s in probs) if probs else 0.0
         pairs = [(t, query) for t in texts]
         scores = self.nli_scorer.predict_pairs(pairs)
         return float(max(s["entailment"] for s in scores)) if scores else 0.0
@@ -53,14 +56,18 @@ class D2RStyleBaseline:
         sents = split_sentences(answer)
         if not sents or not passages:
             return 0.0
-        ev_texts = [f"{p.get('title', '')} {p.get('text', '')}".strip() for p in passages]
+        ev_chunks: List[str] = []
+        for p in passages:
+            ev_chunks.extend(_expand_passage_chunks(passage_text(p)))
+        if not ev_chunks:
+            return 0.0
 
         pairs: List[Tuple[str, str]] = []
         s_indices: List[int] = []
         for s_idx, sent in enumerate(sents):
             hyp = _contextualize_claim(query, sent)
-            for et in ev_texts:
-                pairs.append((et, hyp))
+            for chunk in ev_chunks:
+                pairs.append((chunk, hyp))
                 s_indices.append(s_idx)
 
         scores = self.nli_scorer.predict_pairs(pairs)
@@ -83,8 +90,8 @@ class D2RStyleBaseline:
         n_cand = top_n_candidates if top_n_candidates is not None else self.default_top_n
         token_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
-        def _gen(prompt: str) -> str:
-            g = self.generator.generate_with_stats(prompt)
+        def _gen(prompt: str, system_prompt: Optional[str] = None) -> str:
+            g = self.generator.generate_with_stats(prompt, system_prompt=system_prompt)
             token_usage["prompt_tokens"] += g["prompt_tokens"]
             token_usage["completion_tokens"] += g["completion_tokens"]
             token_usage["total_tokens"] += g["total_tokens"]
@@ -99,21 +106,22 @@ class D2RStyleBaseline:
         )
         evidence = ret_out["results"]
         eq = self._compute_eq(query, evidence)
-        answer = _gen(build_rag_prompt(query, evidence))
-        er = self._compute_er(query, answer, evidence)
 
         diagnosis = "OK"
         repair_attempted = False
 
         if eq < self.eq_threshold:
-            # Insufficient Evidence (IE) -> rewrite local query and re-retrieve locally
+            # Insufficient Evidence (IE) -> rewrite local query and re-retrieve locally before generation
             diagnosis = "IE"
             repair_attempted = True
             rewrite_prompt = (
                 "Rewrite this search query with concise keywords to retrieve missing facts "
                 f"from a local document database. Output only the rewritten query.\n\nQuery: {query}"
             )
-            raw_rewritten = _gen(rewrite_prompt).strip()
+            raw_rewritten = _gen(
+                rewrite_prompt,
+                system_prompt="You are a concise search query rewriter. Output ONLY the rewritten query text.",
+            ).strip()
             rewritten = (raw_rewritten.splitlines()[0].strip()[:200] if raw_rewritten else "") or query
             ret_2 = self.retriever.retrieve(
                 query=rewritten,
@@ -122,27 +130,30 @@ class D2RStyleBaseline:
                 alpha_override=0.5,
                 force_rerank=True,
             )
-            seen = {f"{p.get('doc_id', '')}|{str(p.get('text', ''))[:60]}" for p in evidence}
+            seen = {f"{p.get('doc_id', '')}|{str(p.get('text') or '')[:60]}" for p in evidence}
             merged = list(evidence)
             for p in ret_2["results"]:
-                key = f"{p.get('doc_id', '')}|{str(p.get('text', ''))[:60]}"
+                key = f"{p.get('doc_id', '')}|{str(p.get('text') or '')[:60]}"
                 if key not in seen:
                     seen.add(key)
                     merged.append(p)
             evidence = self.retriever.rerank_passages(query, merged, top_k=k) if merged else []
             answer = _gen(build_rag_prompt(query, evidence))
             er = self._compute_er(query, answer, evidence)
-        elif er < self.er_threshold:
-            # Unfaithful Generation (UG) -> constrained local regeneration
-            diagnosis = "UG"
-            repair_attempted = True
-            fix_prompt = (
-                f"{build_rag_prompt(query, evidence)}\n\n"
-                f"Previous draft contained unsupported claims ({answer}). "
-                "Regenerate strictly from the evidence passages above:"
-            )
-            answer = _gen(fix_prompt)
+        else:
+            answer = _gen(build_rag_prompt(query, evidence))
             er = self._compute_er(query, answer, evidence)
+            if er < self.er_threshold:
+                # Unfaithful Generation (UG) -> constrained local regeneration
+                diagnosis = "UG"
+                repair_attempted = True
+                fix_prompt = (
+                    f"{build_rag_prompt(query, evidence)}\n\n"
+                    f"Previous draft contained unsupported claims ({answer}). "
+                    "Regenerate strictly from the evidence passages above:"
+                )
+                answer = _gen(fix_prompt)
+                er = self._compute_er(query, answer, evidence)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return {

@@ -1,6 +1,7 @@
 import numpy as np
 from baselines.crag_like import CRAGLikeBaseline
-from baselines.react_agent import ReActRAGBaseline
+from baselines.d2r_runner import D2RStyleBaseline
+from baselines.react_agent import ReActRAGBaseline, _parse_react_action
 from src.generation.llm_generator import LLMGenerator
 from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
 from src.verification.nli_utils import SharedNLIScorer
@@ -94,3 +95,28 @@ def test_react_multi_step_and_citation_brackets():
     assert out["web_called"] is True
     assert out["answer"] == "800 IU daily [Web: nih.gov, 2026]."
     assert out["metrics"]["total_tokens"] > 0
+
+
+def test_baselines_no_double_sigmoid_and_react_parser():
+    ret = AdaptiveHybridRetriever(
+        embed_fn=lambda texts: np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32),
+        rerank_fn=lambda q, t: [0.20 for _ in t],
+    )
+    ret.index([{"doc_id": "1", "title": "D", "text": "Alpha beta"}])
+    nli = SharedNLIScorer(nli_fn=lambda pairs: [{"entailment": 0.9, "contradiction": 0.02, "neutral": 0.08} for _ in pairs])
+    gen = LLMGenerator(generate_fn=lambda _: "Answer")
+
+    crag = CRAGLikeBaseline(ret, nli, gen, upper_threshold=0.45, lower_threshold=0.25, relevance_fn=ret._score_rerank)
+    out = crag.run("Query?", web_items_override=[])
+    assert out["crag_action"] == "incorrect"
+    assert out["web_called"] is False
+
+    d2r = D2RStyleBaseline(ret, nli, gen, eq_threshold=0.45, er_threshold=0.30, relevance_fn=ret._score_rerank)
+    assert d2r._compute_eq("Q", [{"title": "T", "text": "X"}]) == 0.20
+
+    assert _parse_react_action("Action: LOCAL_SEARCH[foo]\nThought: next\nAction: FINISH[bar]") == ("LOCAL_SEARCH", "foo")
+    assert _parse_react_action("Action: FINISH[800 IU [Web: nih.gov, 2026].]") == ("FINISH", "800 IU [Web: nih.gov, 2026].")
+
+    react = ReActRAGBaseline(ret, LLMGenerator(generate_fn=lambda _: "Action: WEB_SEARCH[x]"), max_steps=1)
+    r_out = react.run("Q?", web_items_override=[])
+    assert r_out["web_called"] is False

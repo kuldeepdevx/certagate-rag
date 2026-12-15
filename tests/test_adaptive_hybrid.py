@@ -1,5 +1,6 @@
 import numpy as np
-from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
+from src.generation.llm_generator import _clean_generated_text, build_rag_prompt
+from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever, _tokenize
 
 
 def _mock_embed(texts):
@@ -72,4 +73,22 @@ def test_empty_corpus_safe():
     out = retriever.retrieve("test query")
     assert out["results"] == []
     assert out["reranker_used"] is False
+
+
+def test_tokenizer_think_strip_and_prompt_budget():
+    assert _tokenize("France.") == ["france"]
+    ret = AdaptiveHybridRetriever(
+        embed_fn=lambda texts: np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32),
+        rerank_fn=lambda q, t: [0.5 for _ in t],
+    )
+    ret.index([{"doc_id": "1", "title": None, "text": "Capital of France."}])
+    lam = ret.compute_lexical_specificity("What is the capital of France?")
+    assert lam < 0.5
+
+    assert _clean_generated_text("<think>unfinished chain") == ""
+    assert _clean_generated_text("reasoning</think>Paris") == "Paris"
+    long_ev = [{"title": None, "text": "x" * 2000} for _ in range(10)]
+    prompt = build_rag_prompt("Who leads X?", long_ev, max_total_chars=1500)
+    assert prompt.endswith("Question: Who leads X?\n\nGrounded Answer with Inline Citations:")
+    assert len(prompt) < 2000
     

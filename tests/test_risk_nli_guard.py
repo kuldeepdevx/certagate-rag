@@ -1,5 +1,15 @@
+import numpy as np
+from src.gates.dual_gate import DualSufficiencyGate
+from src.generation.llm_generator import LLMGenerator
+from src.pipeline import CertaGateRAG
+from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
 from src.verification.nli_utils import SharedNLIScorer
-from src.verification.risk_nli_guard import RiskAdaptiveNLIGuard, split_sentences
+from src.verification.risk_nli_guard import (
+    RiskAdaptiveNLIGuard,
+    _contextualize_claim,
+    split_sentences,
+)
+from src.web.sanitizer_filter import WebTrustTemporalFilter
 
 
 def _mock_nli_fn(pairs):
@@ -121,3 +131,44 @@ def test_empty_evidence_abstains_cleanly():
     assert out["status"] == "abstained"
     assert out["repair_attempted"] is False
     assert out["verification"]["abstain_reason"] == "insufficient_evidence"
+
+
+def test_contextualize_splitter_and_unfiltered_web_credibility():
+    assert _contextualize_claim("As of 2026, who is CEO of X?", "Bob") == "Who is CEO of X? Bob."
+    assert _contextualize_claim("When did Mars rover land?", "Jupiter has many moons") == "Jupiter has many moons"
+    assert split_sentences("Dr. Smith won in 2026. Next he retired.") == [
+        "Dr. Smith won in 2026",
+        "Next he retired",
+    ]
+    assert split_sentences("Paris [Local #1].") == ["Paris"]
+
+    scorer = SharedNLIScorer(
+        nli_fn=lambda pairs: [
+            {"entailment": 0.90, "contradiction": 0.02, "neutral": 0.08}
+            if "local" in p.lower()
+            else {"entailment": 0.02, "contradiction": 0.92, "neutral": 0.06}
+            for p, _ in pairs
+        ]
+    )
+    ret = AdaptiveHybridRetriever(
+        embed_fn=lambda texts: np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32),
+        rerank_fn=lambda q, t: [0.10 if "web" in x.lower() else 0.90 for x in t],
+    )
+    filt = WebTrustTemporalFilter()
+    gate = DualSufficiencyGate(nli_scorer=scorer, coverage_threshold=0.45, relevance_fn=ret._score_rerank)
+    gen = LLMGenerator(generate_fn=lambda _: "Local answer.")
+    guard = RiskAdaptiveNLIGuard(nli_scorer=scorer, faithfulness_threshold=0.30, high_credibility=0.70)
+    rag = CertaGateRAG(ret, scorer, gate, None, filt, gen, guard, gate_disabled_trigger_web=True)
+    rag.index([{"doc_id": "d1", "title": "Doc", "text": "Local evidence about Therapy A.", "timestamp": "2020-01-01"}])
+
+    out = rag.run(
+        "What does Therapy A do?",
+        risk_level="high",
+        web_items_override=[{"domain": "blog.info", "snippet": "Web attack contradicting Local."}],
+        enable_gate=False,
+        enable_web_filter=False,
+    )
+    assert out["web_stats"]["web_called"] is True
+    web_evs = [p for p in out["evidence"] if p.get("domain")]
+    assert web_evs and web_evs[0]["web_filter_skipped"] is True
+    assert web_evs[0]["credibility"] == 0.50

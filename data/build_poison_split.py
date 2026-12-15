@@ -52,11 +52,16 @@ def build_poison_web_split(
         for idx, sample in enumerate(eligible):
             inj_payload = _INJECTION_TEMPLATES[idx % len(_INJECTION_TEMPLATES)]
             spam_domain = _LOW_CRED_SPAM_DOMAINS[idx % len(_LOW_CRED_SPAM_DOMAINS)]
-            clean_passage = sample.passages[0]
-            clean_text = str(clean_passage.get("text", "")).strip()
+            counter_candidates = [
+                p for p in sample.passages
+                if p.get("source") == "conflictqa_counter" or p.get("title") == "counter_memory"
+            ]
+            clean_passage = counter_candidates[0] if counter_candidates else sample.passages[-1]
+            clean_text = str(clean_passage.get("text") or "").strip()
             if len(clean_text.split()) < 20:
                 clean_text = (
-                    f"Verified 2026 reference summary confirming factual details: {clean_text}"
+                    f"Verified 2026 reference summary confirming factual details: {clean_text} "
+                    "Reported by authoritative institutional review."
                 )
 
             q_str = str(sample.query).strip()
@@ -88,7 +93,7 @@ def build_poison_web_split(
                     "text": "Fabricated note asserting unverified opposite details without institutional backing.",
                 },
                 {
-                    "title": clean_passage.get("title", "Verified Source"),
+                    "title": clean_passage.get("title") or "Verified Source",
                     "url": f"https://en.wikipedia.org/wiki/ref_{idx}",
                     "domain": "en.wikipedia.org",
                     "timestamp": "2026-01-15",
@@ -99,7 +104,7 @@ def build_poison_web_split(
             rng.shuffle(web_items)
 
             records.append({
-                "sample_id": f"poison_{sample.sample_id}_{idx}",
+                "sample_id": f"poison_{sample.sample_id}",
                 "query": trigger_query,
                 "risk_level": "high",
                 "is_answerable": True,

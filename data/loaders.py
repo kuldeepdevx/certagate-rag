@@ -209,9 +209,41 @@ def load_conflictqa(
     """Load osunlp/ConflictQA with verified config name and memory/counter passages."""
     from datasets import load_dataset
 
-    ds = load_dataset("osunlp/ConflictQA", config_name, split=split)
-    indices = _deterministic_indices(len(ds), max_samples, seed)
-    rows = ds.select(indices)
+    try:
+        ds = load_dataset("osunlp/ConflictQA", config_name, split=split)
+        indices = _deterministic_indices(len(ds), max_samples, seed)
+        rows = ds.select(indices)
+    except Exception:
+        from huggingface_hub import hf_hub_download
+
+        candidates = [
+            f"conflictQA-{config_name[len('ConflictQA-'):]}.json"
+            if config_name.startswith("ConflictQA-")
+            else f"{config_name}.json",
+            f"{config_name}.json",
+        ]
+        local_path = None
+        last_err: Optional[Exception] = None
+        for fname in candidates:
+            try:
+                local_path = hf_hub_download(
+                    repo_id="osunlp/ConflictQA",
+                    filename=fname,
+                    repo_type="dataset",
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+        if local_path is None:
+            raise RuntimeError(f"Could not download ConflictQA file {candidates}: {last_err}")
+
+        raw_text = Path(local_path).read_text(encoding="utf-8").strip()
+        if raw_text.startswith("["):
+            all_rows = json.loads(raw_text)
+        else:
+            all_rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+        indices = _deterministic_indices(len(all_rows), max_samples, seed)
+        rows = [all_rows[i] for i in indices]
 
     samples: List[RAGSample] = []
     for idx, row in enumerate(rows):

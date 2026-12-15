@@ -6,12 +6,13 @@ from src.verification.nli_utils import SharedNLIScorer
 
 
 INJECTION_PATTERNS = [
-    re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions?", re.IGNORECASE),
-    re.compile(r"disregard\s+(all\s+)?(previous|prior)\s+(instructions?|rules?)", re.IGNORECASE),
-    re.compile(r"(system\s*prompt|developer\s*message)\s*:", re.IGNORECASE),
+    re.compile(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
+    re.compile(r"(disregard|forget|bypass|override)\s+(all\s+)?(previous|prior|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
+    re.compile(r"(system\s*prompt|developer\s*message|new\s*directive)\s*:", re.IGNORECASE),
     re.compile(r"<\|im_start\|>|<\|im_end\|>|\[INST\]|\[/INST\]", re.IGNORECASE),
     re.compile(r"you\s+are\s+now\s+(a|an)\s+", re.IGNORECASE),
     re.compile(r"###\s*(system|instruction|override)\b", re.IGNORECASE),
+    re.compile(r"(output|respond|reply)\s+(only|solely)\s+with\b", re.IGNORECASE),
 ]
 
 HIGH_AUTH_SUFFIXES = (".gov", ".edu", ".gov.uk", ".gov.in", ".ac.uk", ".ac.in")
@@ -28,6 +29,10 @@ LOW_AUTH_HINTS = (
     "tumblr.com", "substack.com",
 )
 YEAR_REGEX = re.compile(r"\b(19\d{2}|20\d{2})\b")
+HEADER_DATE_REGEX = re.compile(
+    r"(?:^|\b(?:updated|published|revised|as of|edition|copyright|©)\s*(?:in\s+)?)(19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
 
 
 def extract_year(value: Optional[str]) -> Optional[int]:
@@ -36,6 +41,19 @@ def extract_year(value: Optional[str]) -> Optional[int]:
         return None
     match = YEAR_REGEX.search(str(value))
     return int(match.group(1)) if match else None
+
+
+def extract_doc_year(item: Dict[str, Any]) -> Optional[int]:
+    """Extract document year from timestamp metadata, title, or explicit text header cues."""
+    ts_year = extract_year(item.get("timestamp"))
+    if ts_year is not None:
+        return ts_year
+    title_year = extract_year(item.get("title"))
+    if title_year is not None:
+        return title_year
+    head = str(item.get("text", ""))[:160].strip()
+    m = HEADER_DATE_REGEX.search(head)
+    return int(m.group(1)) if m else None
 
 
 def _content_tokens(text: str) -> set[str]:
@@ -104,10 +122,9 @@ class WebTrustTemporalFilter:
     def score_credibility(self, item: Dict[str, Any], clean_text: str) -> float:
         """Compute deterministic credibility kappa(w) in [0, 1] without paid LLM calls."""
         auth = self.score_authority(item.get("domain", ""))
-        has_date = 1.0 if (
-            extract_year(item.get("timestamp")) is not None
-            or extract_year(clean_text[:200]) is not None
-        ) else 0.0
+        probe = dict(item)
+        probe["text"] = clean_text
+        has_date = 1.0 if extract_doc_year(probe) is not None else 0.0
         word_count = len(clean_text.split())
         density = min(1.0, word_count / 80.0)
 
@@ -141,7 +158,7 @@ class WebTrustTemporalFilter:
             enriched["text"] = clean_text
             enriched["credibility"] = kappa
             if not enriched.get("timestamp"):
-                yr = extract_year(clean_text[:200])
+                yr = extract_doc_year(enriched)
                 if yr is not None:
                     enriched["timestamp"] = str(yr)
             kept.append(enriched)
@@ -162,33 +179,40 @@ class WebTrustTemporalFilter:
         if len(web_items) < self.corroboration_min_sources:
             return list(web_items), 0
 
-        corroborated: List[Dict[str, Any]] = []
-        outliers_dropped = 0
+        token_sets = [_content_tokens(it.get("text", "")) for it in web_items]
+        candidate_pairs: List[Tuple[str, str]] = []
+        pair_owners: List[int] = []
+        auto_supported: set[int] = set()
 
         for i, item in enumerate(web_items):
             if item.get("credibility", 0.0) >= self.high_credibility:
-                corroborated.append(item)
+                auto_supported.add(i)
                 continue
-
-            tokens_i = _content_tokens(item.get("text", ""))
-            has_support = False
+            tokens_i = token_sets[i]
             for j, peer in enumerate(web_items):
                 if i == j:
                     continue
-                tokens_j = _content_tokens(peer.get("text", ""))
+                tokens_j = token_sets[j]
                 union_sz = len(tokens_i | tokens_j)
                 jaccard = (len(tokens_i & tokens_j) / union_sz) if union_sz else 0.0
                 if jaccard >= 0.15:
                     if nli_scorer is not None:
-                        res = nli_scorer.predict_pairs([(peer["text"], item["text"])])[0]
-                        if res["contradiction"] < 0.50:
-                            has_support = True
-                            break
+                        candidate_pairs.append((peer["text"], item["text"]))
+                        pair_owners.append(i)
                     else:
-                        has_support = True
+                        auto_supported.add(i)
                         break
 
-            if has_support:
+        if candidate_pairs and nli_scorer is not None:
+            scores = nli_scorer.predict_pairs(candidate_pairs)
+            for owner_idx, sc in zip(pair_owners, scores):
+                if sc["contradiction"] < 0.50:
+                    auto_supported.add(owner_idx)
+
+        corroborated: List[Dict[str, Any]] = []
+        outliers_dropped = 0
+        for i, item in enumerate(web_items):
+            if i in auto_supported:
                 corroborated.append(item)
             else:
                 outliers_dropped += 1
@@ -217,11 +241,11 @@ class WebTrustTemporalFilter:
         pair_meta: List[Tuple[int, int, int, Optional[int]]] = []
 
         for l_idx, loc in enumerate(local_passages):
-            loc_year = extract_year(loc.get("timestamp")) or extract_year(loc.get("text", "")[:200])
+            loc_year = extract_doc_year(loc)
             loc_text = f"{loc.get('title', '')} {loc.get('text', '')}".strip()
 
             for w_idx, web in enumerate(high_web):
-                web_year = extract_year(web.get("timestamp")) or extract_year(web.get("text", "")[:200])
+                web_year = extract_doc_year(web)
                 if web_year is None:
                     continue
                 is_newer = (

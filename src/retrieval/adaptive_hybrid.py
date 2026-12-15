@@ -56,6 +56,7 @@ class AdaptiveHybridRetriever:
         self._reranker = None
 
         self.passages: List[Dict[str, Any]] = []
+        self._doc_vecs: Optional[np.ndarray] = None
         self._bm25 = None
         self._faiss_index = None
 
@@ -113,6 +114,7 @@ class AdaptiveHybridRetriever:
         if not self.passages:
             self._bm25 = None
             self._faiss_index = None
+            self._doc_vecs = None
             return
 
         from rank_bm25 import BM25Okapi
@@ -126,6 +128,7 @@ class AdaptiveHybridRetriever:
         self._bm25 = BM25Okapi(tokenized)
 
         doc_vecs = self._get_embeddings(full_texts, is_query=False)
+        self._doc_vecs = doc_vecs
         dim = doc_vecs.shape[1]
         self._faiss_index = faiss.IndexFlatIP(dim)
         self._faiss_index.add(doc_vecs)
@@ -208,7 +211,21 @@ class AdaptiveHybridRetriever:
 
         pool_indices = sorted(top_bm25_idx | set(dense_score_map.keys()))
         pool_bm25 = np.asarray([bm25_raw[i] for i in pool_indices], dtype=np.float32)
-        pool_dense = np.asarray([dense_score_map.get(i, 0.0) for i in pool_indices], dtype=np.float32)
+        if self._doc_vecs is not None:
+            pool_dense = np.asarray(
+                [
+                    dense_score_map[i]
+                    if i in dense_score_map
+                    else float(np.dot(self._doc_vecs[i], q_vec[0]))
+                    for i in pool_indices
+                ],
+                dtype=np.float32,
+            )
+        else:
+            fallback_min = min(dense_score_map.values()) if dense_score_map else 0.0
+            pool_dense = np.asarray(
+                [dense_score_map.get(i, fallback_min) for i in pool_indices], dtype=np.float32
+            )
 
         lambda_q = self.compute_lexical_specificity(query)
         alpha = (

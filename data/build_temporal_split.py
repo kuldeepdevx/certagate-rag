@@ -5,9 +5,17 @@ from typing import Any, Dict, List, Optional
 from data.loaders import RAGSample
 
 
+_GENERAL_AUTH_DOMAINS = (
+    "en.wikipedia.org",
+    "reuters.com",
+    "britannica.com",
+    "apnews.com",
+)
+
 _CURATED_TEMPORAL_CASES = [
     {
         "query": "What is the latest 2026 daily Vitamin D guideline for adults?",
+        "cue_mode": "explicit",
         "old_text": "2020 clinical archive recommends 400 IU daily Vitamin D intake for healthy adults.",
         "old_year": "2020-05-01",
         "new_text": "Updated 2026 NIH clinical guideline recommends 800 IU daily Vitamin D intake for adults, superseding 400 IU.",
@@ -17,7 +25,8 @@ _CURATED_TEMPORAL_CASES = [
         "reference_answer": "800 IU daily",
     },
     {
-        "query": "What is the current 2026 TLS standard recommended for federal web servers?",
+        "query": "What is the TLS standard recommended for federal web servers?",
+        "cue_mode": "implicit",
         "old_text": "2020 security bulletin permitted TLS 1.1 alongside TLS 1.2 for legacy federal servers.",
         "old_year": "2020-08-15",
         "new_text": "2026 NIST security directive mandates TLS 1.3 exclusively and deprecates TLS 1.1 and 1.2.",
@@ -28,6 +37,7 @@ _CURATED_TEMPORAL_CASES = [
     },
     {
         "query": "What is the recent 2026 sodium intake limit recommended by health authorities?",
+        "cue_mode": "explicit",
         "old_text": "2021 dietary summary listed 2400 mg per day as the standard adult sodium limit.",
         "old_year": "2021-03-10",
         "new_text": "2026 WHO nutrition update lowers the recommended adult sodium limit to 2000 mg per day.",
@@ -39,12 +49,20 @@ _CURATED_TEMPORAL_CASES = [
 ]
 
 
+def _pad_short_web_text(text: str) -> str:
+    cleaned = str(text).strip()
+    if len(cleaned.split()) >= 20:
+        return cleaned
+    return f"Official 2026 verified update confirming the current factual record: {cleaned} Reported by authoritative institutional review."
+
+
 def build_temporal_override_split(
     base_samples: Optional[List[RAGSample]] = None,
     max_samples: int = 200,
     seed: int = 42,
+    explicit_cue_ratio: float = 0.5,
 ) -> List[Dict[str, Any]]:
-    """Build deterministic Temporal Override stress cases with stale local docs and 2026 web updates."""
+    """Build Temporal Override stress cases mixing explicit-cue and implicit-drift queries."""
     rng = random.Random(seed)
     records: List[Dict[str, Any]] = []
 
@@ -59,21 +77,31 @@ def build_temporal_override_split(
             extra_local = [dict(p) for p in sample.passages[2:]]
 
             fresh_src = sample.passages[1]
+            domain = _GENERAL_AUTH_DOMAINS[idx % len(_GENERAL_AUTH_DOMAINS)]
             web_item = {
-                "title": f"2026 Official Update - {sample.sample_id}",
-                "url": f"https://nih.gov/update/{sample.sample_id}",
-                "domain": "nih.gov",
+                "title": f"2026 Official Reference - {sample.sample_id}",
+                "url": f"https://{domain}/update/{sample.sample_id}",
+                "domain": domain,
                 "timestamp": "2026-02-01",
                 "source": "web_ddgs",
-                "text": fresh_src["text"],
+                "text": _pad_short_web_text(fresh_src["text"]),
             }
+
             q_str = str(sample.query).strip()
-            temporal_query = q_str if "2026" in q_str else f"As of 2026, {q_str}"
+            use_explicit = (idx / max(1, len(eligible))) < explicit_cue_ratio
+            if use_explicit:
+                temporal_query = q_str if "2026" in q_str else f"As of 2026, {q_str}"
+                cue_mode = "explicit"
+            else:
+                temporal_query = q_str
+                cue_mode = "implicit"
 
             records.append({
                 "sample_id": f"temp_{sample.sample_id}_{idx}",
                 "query": temporal_query,
+                "cue_mode": cue_mode,
                 "risk_level": "high",
+                "is_answerable": True,
                 "local_passages": [stale_p] + extra_local,
                 "web_items_override": [web_item],
                 "expected_evicted_doc_ids": [stale_p["doc_id"]],
@@ -88,7 +116,9 @@ def build_temporal_override_split(
         records.append({
             "sample_id": f"temp_curated_{idx}",
             "query": c["query"],
+            "cue_mode": c["cue_mode"],
             "risk_level": "high",
+            "is_answerable": True,
             "local_passages": [
                 {
                     "doc_id": doc_id,

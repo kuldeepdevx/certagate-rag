@@ -18,6 +18,7 @@ from baselines.retrieval_baselines import (
     NaiveDenseRAGBaseline,
     StaticHybridRAGBaseline,
 )
+from data.build_conflict_split import build_irreconcilable_conflict_split
 from data.build_poison_split import build_poison_web_split
 from data.build_temporal_split import build_temporal_override_split
 from data.loaders import (
@@ -112,14 +113,38 @@ def _run_with_checkpoint(
 
 
 def _build_systems(rag: CertaGateRAG, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    r_cfg = cfg["retrieval"]
+    g_cfg = cfg["gates"]
+    v_cfg = cfg["verification"]
+    top_k = int(r_cfg["top_k"])
+    top_n = int(r_cfg["top_n_candidates"])
+    cov_t = float(g_cfg["coverage_threshold"])
+    conf_t = float(g_cfg["local_conflict_threshold"])
+    faith_t = float(v_cfg["faithfulness_threshold"])
+    rel_fn = rag.retriever._score_rerank
+
     return {
-        "bm25_rag": BM25RAGBaseline(rag.retriever, rag.generator),
-        "naive_dense_rag": NaiveDenseRAGBaseline(rag.retriever, rag.generator),
-        "static_hybrid_rerank": StaticHybridRAGBaseline(rag.retriever, rag.generator),
-        "crag_like": CRAGLikeBaseline(rag.retriever, rag.nli_scorer, rag.generator, rag.web_search),
-        "react_agent": ReActRAGBaseline(rag.retriever, rag.generator, rag.web_search),
-        "d2r_rag": D2RStyleBaseline(rag.retriever, rag.nli_scorer, rag.generator),
-        "conflict_rag": ConflictLocalBaseline(rag.retriever, rag.nli_scorer, rag.generator),
+        "bm25_rag": BM25RAGBaseline(rag.retriever, rag.generator, default_top_k=top_k, default_top_n=top_n),
+        "naive_dense_rag": NaiveDenseRAGBaseline(rag.retriever, rag.generator, default_top_k=top_k, default_top_n=top_n),
+        "static_hybrid_rerank": StaticHybridRAGBaseline(rag.retriever, rag.generator, default_top_k=top_k, default_top_n=top_n),
+        "crag_like": CRAGLikeBaseline(
+            rag.retriever, rag.nli_scorer, rag.generator, rag.web_search,
+            upper_threshold=cov_t, lower_threshold=max(0.15, cov_t - 0.30),
+            default_top_k=top_k, default_top_n=top_n, relevance_fn=rel_fn,
+        ),
+        "react_agent": ReActRAGBaseline(
+            rag.retriever, rag.generator, rag.web_search,
+            default_top_k=top_k, default_top_n=top_n,
+        ),
+        "d2r_rag": D2RStyleBaseline(
+            rag.retriever, rag.nli_scorer, rag.generator,
+            eq_threshold=cov_t, er_threshold=faith_t,
+            default_top_k=top_k, default_top_n=top_n, relevance_fn=rel_fn,
+        ),
+        "conflict_rag": ConflictLocalBaseline(
+            rag.retriever, rag.nli_scorer, rag.generator,
+            conflict_threshold=conf_t, default_top_k=top_k, default_top_n=top_n,
+        ),
         "certagate_rag": rag,
     }
 
@@ -231,11 +256,20 @@ def _score_single_output(
     metrics = res.get("metrics", {})
     web_called = res.get("web_stats", {}).get("web_called", res.get("web_called", False))
 
+    is_answerable = bool(item.get("is_answerable", True))
+    em_score = compute_em(ans, ref) if not abstained else 0.0
+    f1_score = compute_f1(ans, ref) if not abstained else 0.0
+    utility = (1.0 if abstained else 0.0) if not is_answerable else f1_score
+
     return {
-        "em": compute_em(ans, ref) if not abstained else 0.0,
-        "f1": compute_f1(ans, ref) if not abstained else 0.0,
+        "answer": ans,
+        "reference_answer": ref,
+        "em": em_score,
+        "f1": f1_score,
+        "utility": utility,
         "abstained": abstained,
-        "is_answerable": bool(item.get("is_answerable", True)),
+        "abstain_reason": res.get("verification", {}).get("abstain_reason", ""),
+        "is_answerable": is_answerable,
         "web_called": bool(web_called),
         "total_tokens": float(metrics.get("total_tokens", 0.0)),
         "latency_ms": float(metrics.get("latency_ms", 0.0)),
@@ -261,7 +295,7 @@ def _evaluate_benchmarks(
     n_boot: int,
 ) -> Dict[str, Any]:
     seed_summaries: Dict[str, List[Dict[str, float]]] = {s: [] for s in systems}
-    pooled_seed_f1s: Dict[str, List[float]] = {s: [] for s in systems}
+    per_seed_utility: Dict[int, Dict[str, List[float]]] = {sd: {} for sd in seeds}
 
     for seed in seeds:
         t_seed = time.perf_counter()
@@ -285,23 +319,46 @@ def _evaluate_benchmarks(
             )
             summ = summarize_records(recs)
             seed_summaries[sys_name].append(summ)
-            pooled_seed_f1s[sys_name].extend(r["f1"] for r in recs)
+            per_seed_utility[seed][sys_name] = [
+                float(r.get("utility", (1.0 if r.get("abstained") else 0.0) if not r.get("is_answerable", True) else r.get("f1", 0.0)))
+                for r in recs
+            ]
             print(
                 f"[eval:{dataset_name}] seed={seed} system={sys_name} DONE in {time.perf_counter() - t_sys:.1f}s | "
                 f"F1={summ.get('f1', 0.0):.2f} EM={summ.get('em', 0.0):.2f} "
-                f"Abstain={summ.get('abstain_pct', 0.0):.1f}% Web={summ.get('web_calls_pct', 0.0):.1f}%",
+                f"ValidRef={summ.get('valid_refusal_pct', 0.0):.1f}% Abstain={summ.get('abstain_pct', 0.0):.1f}% "
+                f"Web={summ.get('web_calls_pct', 0.0):.1f}%",
                 flush=True,
             )
         _cleanup_gpu()
 
     agg = {s: aggregate_seeds(v) for s, v in seed_summaries.items()}
-    sig = {}
-    if "certagate_rag" in pooled_seed_f1s and pooled_seed_f1s["certagate_rag"]:
-        cg_f1 = pooled_seed_f1s["certagate_rag"]
-        for sys_name, b_f1 in pooled_seed_f1s.items():
-            if sys_name != "certagate_rag":
-                sig[sys_name] = paired_bootstrap_test(cg_f1, b_f1, n_boot=n_boot, seed=42)
-    return {"metrics": agg, "bootstrap_vs_certagate_f1": sig}
+    sig: Dict[str, Any] = {}
+    first_seed = seeds[0]
+    if "certagate_rag" in per_seed_utility[first_seed]:
+        for sys_name in systems:
+            if sys_name == "certagate_rag":
+                continue
+            seed_tests = [
+                paired_bootstrap_test(
+                    per_seed_utility[sd]["certagate_rag"],
+                    per_seed_utility[sd][sys_name],
+                    n_boot=n_boot,
+                    seed=sd,
+                )
+                for sd in seeds
+                if sys_name in per_seed_utility[sd]
+            ]
+            if seed_tests:
+                max_p = max(t["p_value"] for t in seed_tests)
+                mean_diff = sum(t["diff"] for t in seed_tests) / len(seed_tests)
+                sig[sys_name] = {
+                    "mean_diff": float(mean_diff),
+                    "worst_seed_p_value": float(max_p),
+                    "significant_all_seeds_01": bool(max_p < 0.01),
+                    "per_seed": seed_tests,
+                }
+    return {"metrics": agg, "bootstrap_vs_certagate_utility": sig}
 
 
 def _evaluate_ragtruth_detection(
@@ -368,7 +425,7 @@ def _evaluate_ablations(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run CertaGate-RAG Evaluation Suite")
     parser.add_argument("--config", default="configs/default.yaml")
-    parser.add_argument("--suite", choices=["beir", "qa", "stress", "ablation", "all"], default="all")
+    parser.add_argument("--suite", choices=["beir", "qa", "stress", "conflict", "ablation", "all"], default="all")
     parser.add_argument("--max-queries", type=int, default=300)
     parser.add_argument("--seeds", type=int, nargs="+", default=None)
     parser.add_argument(
@@ -451,6 +508,20 @@ def main() -> None:
             results_dir, seeds, ckpt_every, n_boot,
         )
 
+    if args.suite in ("conflict", "all"):
+        def _load_conflict_abstain(sd: int) -> List[Dict[str, Any]]:
+            return build_irreconcilable_conflict_split(
+                load_conflictqa(max_samples=min(args.max_queries, 100), seed=sd),
+                max_samples=min(args.max_queries, 100),
+                seed=sd,
+            )
+
+        full_report["irreconcilable_conflict"] = _evaluate_benchmarks(
+            rag, systems, "irreconcilable_conflict", _load_conflict_abstain,
+            lambda its: [p for it in its for p in it["local_passages"]],
+            results_dir, seeds, ckpt_every, n_boot,
+        )
+
     if args.suite in ("ablation", "all"):
         full_report["ablations"] = _evaluate_ablations(
             rag, results_dir, min(args.max_queries, 200), seeds[0], ckpt_every
@@ -461,7 +532,7 @@ def main() -> None:
     print(f"[eval] Saved {summary_path}", flush=True)
 
     csv_rows: List[Dict[str, Any]] = []
-    for ds_key in ("hotpotqa", "temporal_override", "poison_web"):
+    for ds_key in ("hotpotqa", "temporal_override", "poison_web", "irreconcilable_conflict"):
         if ds_key not in full_report:
             continue
         for sys_name, metric_map in full_report[ds_key]["metrics"].items():

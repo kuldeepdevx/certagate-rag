@@ -4,6 +4,7 @@ import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from src.verification.nli_utils import SharedNLIScorer
+from src.web.sanitizer_filter import YEAR_REGEX, extract_doc_year
 
 
 DEFAULT_TEMPORAL_CUES = (
@@ -44,12 +45,23 @@ class DualSufficiencyGate:
         return any(pat.search(ql) for pat in self._temporal_patterns)
 
     @staticmethod
+    def has_archive_staleness(query: str, local_passages: List[Dict[str, Any]], stale_cutoff_year: int = 2022) -> bool:
+        """Detect old archive top-1 local chunks (<= 2022) unless query asks about an explicit past year."""
+        if not local_passages:
+            return False
+        past_years = [int(y) for y in YEAR_REGEX.findall(query) if int(y) <= stale_cutoff_year]
+        if past_years:
+            return False
+        top_year = extract_doc_year(local_passages[0])
+        return top_year is not None and top_year <= stale_cutoff_year
+
+    @staticmethod
     def _passage_text(p: Dict[str, Any]) -> str:
         return f"{p.get('title', '')} {p.get('text', '')}".strip()
 
     def evaluate(self, query: str, local_passages: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Decide whether to trigger web fallback and record diagnostic signals."""
-        tau_stale = self.has_temporal_cue(query)
+        tau_stale = self.has_temporal_cue(query) or self.has_archive_staleness(query, local_passages)
 
         if not local_passages:
             reasons = ["insufficient_coverage"]

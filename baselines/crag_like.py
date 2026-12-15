@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from src.generation.llm_generator import LLMGenerator, build_rag_prompt
 from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
@@ -24,6 +25,7 @@ class CRAGLikeBaseline:
         lower_threshold: float = 0.25,
         default_top_k: int = 5,
         default_top_n: int = 20,
+        relevance_fn: Optional[Callable[[str, List[str]], List[float]]] = None,
     ):
         self.retriever = retriever
         self.nli_scorer = nli_scorer
@@ -33,6 +35,21 @@ class CRAGLikeBaseline:
         self.lower_threshold = lower_threshold
         self.default_top_k = default_top_k
         self.default_top_n = default_top_n
+        self.relevance_fn = relevance_fn
+
+    def _compute_eq(self, query: str, passages: List[Dict[str, Any]]) -> float:
+        if not passages:
+            return 0.0
+        texts = [f"{p.get('title', '')} {p.get('text', '')}".strip() for p in passages]
+        if self.relevance_fn is not None:
+            if all("rerank_score" in p for p in passages):
+                logits = [float(p["rerank_score"]) for p in passages]
+            else:
+                logits = [float(s) for s in self.relevance_fn(query, texts)]
+            return max(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in logits) if logits else 0.0
+        pairs = [(t, query) for t in texts]
+        scores = self.nli_scorer.predict_pairs(pairs)
+        return float(max(s["entailment"] for s in scores)) if scores else 0.0
 
     def run(
         self,
@@ -53,16 +70,7 @@ class CRAGLikeBaseline:
             force_rerank=True,
         )
         local_passages = ret_out["results"]
-
-        if local_passages:
-            pairs = [
-                (f"{p.get('title', '')} {p.get('text', '')}".strip(), query)
-                for p in local_passages
-            ]
-            scores = self.nli_scorer.predict_pairs(pairs)
-            eq = max(s["entailment"] for s in scores)
-        else:
-            eq = 0.0
+        eq = self._compute_eq(query, local_passages)
 
         if eq >= self.upper_threshold:
             action = "correct"

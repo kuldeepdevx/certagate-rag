@@ -23,6 +23,14 @@ def _passage_text(p: Dict[str, Any]) -> str:
     return f"{p.get('title', '')} {p.get('text', '')}".strip()
 
 
+def _contextualize_claim(query: str, sentence: str) -> str:
+    """Wrap ultra-short elliptical answers (<= 3 words) with the question for NLI."""
+    if len(sentence.split()) > 3:
+        return sentence
+    q_clean = query.strip()
+    return f"Question: {q_clean} Answer: {sentence}" if q_clean else sentence
+
+
 def _expand_passage_chunks(text: str, max_words: int = 280, stride_words: int = 200) -> List[str]:
     """Split oversized contexts into overlapping chunks so DeBERTa-v3 512-token window never truncates tail facts."""
     words = text.split()
@@ -136,23 +144,17 @@ class RiskAdaptiveNLIGuard:
         pairs: List[Tuple[str, str]] = []
         pair_map: List[Tuple[int, int]] = []
         for s_idx, sent in enumerate(checked_sentences):
+            hyp = _contextualize_claim(query, sent)
             for e_idx, chunk_text in ev_chunk_list:
-                pairs.append((chunk_text, sent))
+                pairs.append((chunk_text, hyp))
                 pair_map.append((s_idx, e_idx))
 
         raw_scores = self.nli.predict_pairs(pairs)
         sent_scores: Dict[int, List[Tuple[int, Dict[str, float]]]] = {
             i: [] for i in range(len(checked_sentences))
         }
-        ev_best_ent = [0.0] * len(evidence)
-        ev_best_con = [0.0] * len(evidence)
-
         for (s_idx, e_idx), sc in zip(pair_map, raw_scores):
             sent_scores[s_idx].append((e_idx, sc))
-            if sc["entailment"] > ev_best_ent[e_idx]:
-                ev_best_ent[e_idx] = sc["entailment"]
-            if sc["contradiction"] > ev_best_con[e_idx]:
-                ev_best_con[e_idx] = sc["contradiction"]
 
         sentence_results: List[Dict[str, Any]] = []
         supported_count = 0
@@ -160,19 +162,51 @@ class RiskAdaptiveNLIGuard:
         contradicted_count = 0
         entailed_indices: set[int] = set()
         conflicting_indices: set[int] = set()
+        max_claim_entropy = 0.0
 
         for s_idx, sent in enumerate(checked_sentences):
             best_ent = 0.0
             best_con = 0.0
             best_ent_ev = -1
             best_con_ev = -1
+            per_ev_ent = [0.0] * len(evidence)
+            per_ev_con = [0.0] * len(evidence)
+
             for e_idx, sc in sent_scores[s_idx]:
+                if sc["entailment"] > per_ev_ent[e_idx]:
+                    per_ev_ent[e_idx] = sc["entailment"]
+                if sc["contradiction"] > per_ev_con[e_idx]:
+                    per_ev_con[e_idx] = sc["contradiction"]
                 if sc["entailment"] > best_ent:
                     best_ent = sc["entailment"]
                     best_ent_ev = e_idx
                 if sc["contradiction"] > best_con:
                     best_con = sc["contradiction"]
                     best_con_ev = e_idx
+
+            claim_ent_mass = 0.0
+            claim_con_mass = 0.0
+            support_passages = 0
+            oppose_passages = 0
+            for e_idx in range(len(evidence)):
+                e_val = per_ev_ent[e_idx]
+                c_val = per_ev_con[e_idx]
+                if e_val >= 0.40 and e_val > c_val:
+                    claim_ent_mass += e_val
+                    support_passages += 1
+                    if e_val >= self.faithfulness_threshold:
+                        entailed_indices.add(e_idx)
+                elif c_val >= 0.40 and c_val > e_val:
+                    claim_con_mass += c_val
+                    oppose_passages += 1
+                    if c_val > self.contradict_threshold:
+                        conflicting_indices.add(e_idx)
+
+            if support_passages >= 1 and oppose_passages >= 1:
+                tot = claim_ent_mass + claim_con_mass
+                h_claim = _binary_entropy(claim_ent_mass / tot) if tot > 0 else 0.0
+                if h_claim > max_claim_entropy:
+                    max_claim_entropy = h_claim
 
             if best_con > self.contradict_threshold and best_con > best_ent:
                 verdict = "contradicted"
@@ -197,20 +231,37 @@ class RiskAdaptiveNLIGuard:
 
         er = supported_count / len(checked_sentences)
 
-        # Compute disagreement entropy H across active-stance evidence passages
-        active_ent = 0.0
-        active_con = 0.0
-        for e_idx in range(len(evidence)):
-            if ev_best_ent[e_idx] >= 0.30 or ev_best_con[e_idx] >= 0.30:
-                active_ent += ev_best_ent[e_idx]
-                active_con += ev_best_con[e_idx]
-                if ev_best_con[e_idx] > self.contradict_threshold:
-                    conflicting_indices.add(e_idx)
-                if ev_best_ent[e_idx] >= self.faithfulness_threshold:
-                    entailed_indices.add(e_idx)
+        # Evidence-level pairwise conflict entropy across top-4 high-credibility passages
+        max_ev_entropy = 0.0
+        if full_verify and len(evidence) >= 2:
+            cred_idxs = [
+                i for i, p in enumerate(evidence[:4])
+                if float(p.get("credibility", 0.80)) >= 0.70
+            ]
+            if len(cred_idxs) >= 2:
+                ev_pairs: List[Tuple[str, str]] = []
+                ev_pair_idxs: List[Tuple[int, int]] = []
+                for idx_a in range(len(cred_idxs)):
+                    for idx_b in range(idx_a + 1, len(cred_idxs)):
+                        i, j = cred_idxs[idx_a], cred_idxs[idx_b]
+                        ti, tj = _passage_text(evidence[i]), _passage_text(evidence[j])
+                        ev_pairs.append((ti, tj))
+                        ev_pair_idxs.append((i, j))
+                        ev_pairs.append((tj, ti))
+                        ev_pair_idxs.append((j, i))
+                if ev_pairs:
+                    ev_scores = self.nli.predict_pairs(ev_pairs)
+                    for (i, j), sc in zip(ev_pair_idxs, ev_scores):
+                        if sc["contradiction"] > self.contradict_threshold:
+                            ki = float(evidence[i].get("credibility", 0.80))
+                            kj = float(evidence[j].get("credibility", 0.80))
+                            h_ev = _binary_entropy(ki / (ki + kj)) if (ki + kj) > 0 else 0.0
+                            if h_ev > max_ev_entropy:
+                                max_ev_entropy = h_ev
+                            conflicting_indices.add(i)
+                            conflicting_indices.add(j)
 
-        total_stance = active_ent + active_con
-        disagreement_entropy = _binary_entropy(active_ent / total_stance) if total_stance > 0 else 0.0
+        disagreement_entropy = float(max(max_claim_entropy, max_ev_entropy))
 
         entailed_passages = [evidence[i] for i in sorted(entailed_indices)]
         conflicting_passages = [evidence[i] for i in sorted(conflicting_indices)]
@@ -219,7 +270,7 @@ class RiskAdaptiveNLIGuard:
         irreconcilable = disagreement_entropy >= self.disagreement_entropy_max
         insufficient = is_high_risk and (er < self.faithfulness_threshold or len(entailed_passages) == 0)
         needs_repair = (unsupported_count > 0 or contradicted_count > 0) and not irreconcilable
-        should_abstain = irreconcilable or insufficient or contradicted_count > 0
+        should_abstain = is_high_risk and (irreconcilable or insufficient or contradicted_count > 0)
 
         if irreconcilable:
             abstain_reason = "irreconcilable_conflict"

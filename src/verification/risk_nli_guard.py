@@ -15,9 +15,30 @@ from src.verification.nli_utils import (
 
 PROVENANCE_TAG_RE = re.compile(r"\[(?:Local|Web)[^\]]*\]", re.IGNORECASE)
 _TEMPORAL_PREFIX_RE = re.compile(
-    r"^(?:as\s+of\s+(?:19|20)\d{2}|currently|today|recently|now)\s*,?\s*",
+    r"^(?:as\s+of\s+(?:19|20)\d{2}(?:\s*[:,]?\s+|\s+)|(?:currently|recently)\b(?:\s*,\s*|\s+)|(?:today|now)\s*,\s*)",
     re.IGNORECASE,
 )
+
+
+def _strip_temporal_prefix(text: str) -> str:
+    """Strip leading temporal framing prefixes safely, returning original text if empty."""
+    orig = (text or "").strip()
+    if not orig:
+        return ""
+    cur = orig
+    while True:
+        nxt = _TEMPORAL_PREFIX_RE.sub("", cur, count=1).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur if cur else orig
+
+
+def _capitalize_claim(text: str) -> str:
+    """Capitalize sentence start unless it looks like mixed-case camelCase (e.g. iPhone)."""
+    if text and text[0].islower() and (len(text) < 2 or not text[1].isupper()):
+        return text[0].upper() + text[1:]
+    return text
 
 
 def split_sentences(text: str) -> List[str]:
@@ -33,14 +54,17 @@ def _passage_text(p: Dict[str, Any]) -> str:
 
 
 def _contextualize_claim(query: str, sentence: str) -> str:
-    """Wrap ultra-short elliptical answers (<= 3 words) with the question as pure NLI hypothesis."""
-    if len(sentence.split()) > 3:
+    """Strip leading temporal framing and wrap short elliptical answers (<= 3 words) with query."""
+    s_clean = _strip_temporal_prefix(sentence)
+    if not s_clean:
         return sentence
-    q_clean = _TEMPORAL_PREFIX_RE.sub("", query.strip()).strip()
+    if len(s_clean.split()) > 3:
+        return _capitalize_claim(s_clean)
+    q_clean = _strip_temporal_prefix(query)
     if not q_clean:
-        return sentence
-    q_clean = q_clean[0].upper() + q_clean[1:] if len(q_clean) > 1 else q_clean.upper()
-    return f"{q_clean} {sentence.rstrip('.!?')}."
+        return s_clean
+    q_clean = _capitalize_claim(q_clean)
+    return f"{q_clean} {s_clean.rstrip('.!?')}."
 
 
 def _expand_passage_chunks(text: str, max_words: int = 280, stride_words: int = 200) -> List[str]:
@@ -156,10 +180,59 @@ class RiskAdaptiveNLIGuard:
             core = next((s for s in sentences if len(s.split()) >= 4), sentences[0])
             checked_sentences = [core]
 
+        ev_texts = [_passage_text(p) for p in evidence]
         ev_chunk_list: List[Tuple[int, str]] = []
-        for e_idx, p in enumerate(evidence):
-            for chunk in _expand_passage_chunks(_passage_text(p)):
-                ev_chunk_list.append((e_idx, chunk))
+        for e_idx, txt in enumerate(ev_texts):
+            if not txt:
+                continue
+            for chunk in _expand_passage_chunks(txt):
+                if chunk.strip():
+                    ev_chunk_list.append((e_idx, chunk))
+
+        if not ev_chunk_list:
+            return {
+                "mode": mode,
+                "er": 0.0,
+                "supported_count": 0,
+                "unsupported_count": len(checked_sentences),
+                "contradicted_count": 0,
+                "checked_count": len(checked_sentences),
+                "sentence_results": [
+                    {"sentence": s, "verdict": "unsupported", "entailment": 0.0, "contradiction": 0.0}
+                    for s in checked_sentences
+                ],
+                "entailed_passages": [],
+                "conflicting_passages": [],
+                "disagreement_entropy": 0.0,
+                "needs_repair": False,
+                "should_abstain": True,
+                "abstain_reason": "insufficient_evidence",
+            }
+
+        rr_ok: List[bool] = [
+            True if p.get("rerank_score") is None else float(p["rerank_score"]) >= 0.25
+            for p in evidence
+        ]
+        eligible_rr = [i for i in range(len(evidence)) if rr_ok[i] and ev_texts[i]]
+        joint_pair_idxs: Optional[Tuple[int, int]] = None
+        joint_text = ""
+        if len(eligible_rr) >= 2:
+            ranked_rr = sorted(
+                eligible_rr,
+                key=lambda i: (
+                    -(float(evidence[i]["rerank_score"]) if evidence[i].get("rerank_score") is not None else 1.0),
+                    i,
+                ),
+            )
+            i0, i1 = ranked_rr[0], ranked_rr[1]
+            w0 = ev_texts[i0].split()
+            w1 = ev_texts[i1].split()
+            if w0 and w1:
+                b0 = min(len(w0), max(140, 280 - len(w1)))
+                b1 = min(len(w1), 280 - b0)
+                joint_text = f"{' '.join(w0[:b0])} {' '.join(w1[:b1])}".strip()
+                if joint_text:
+                    joint_pair_idxs = (i0, i1)
 
         pairs: List[Tuple[str, str]] = []
         pair_map: List[Tuple[int, int]] = []
@@ -168,13 +241,20 @@ class RiskAdaptiveNLIGuard:
             for e_idx, chunk_text in ev_chunk_list:
                 pairs.append((chunk_text, hyp))
                 pair_map.append((s_idx, e_idx))
+            if joint_text:
+                pairs.append((joint_text, hyp))
+                pair_map.append((s_idx, -1))
 
         raw_scores = self.nli.predict_pairs(pairs)
         sent_scores: Dict[int, List[Tuple[int, Dict[str, float]]]] = {
             i: [] for i in range(len(checked_sentences))
         }
+        joint_ent_scores: Dict[int, float] = {}
         for (s_idx, e_idx), sc in zip(pair_map, raw_scores):
-            sent_scores[s_idx].append((e_idx, sc))
+            if e_idx >= 0:
+                sent_scores[s_idx].append((e_idx, sc))
+            else:
+                joint_ent_scores[s_idx] = float(sc["entailment"])
 
         sentence_results: List[Dict[str, Any]] = []
         supported_count = 0
@@ -184,7 +264,19 @@ class RiskAdaptiveNLIGuard:
         conflicting_indices: set[int] = set()
         max_claim_entropy = 0.0
 
+        q_clean = _strip_temporal_prefix(query)
+        q_toks = content_tokens(q_clean) if q_clean else set()
+        ev_toks = [content_tokens(txt) for txt in ev_texts]
+        single_unscored_ev = len(evidence) == 1 and evidence[0].get("rerank_score") is None
+
         for s_idx, sent in enumerate(checked_sentences):
+            s_clean = _strip_temporal_prefix(sent) or sent
+            target_toks = q_toks | content_tokens(s_clean)
+            can_oppose = [
+                rr_ok[i] and (single_unscored_ev or not target_toks or bool(ev_toks[i] & target_toks))
+                for i in range(len(evidence))
+            ]
+
             best_ent = 0.0
             best_con = 0.0
             best_ent_ev = -1
@@ -200,9 +292,20 @@ class RiskAdaptiveNLIGuard:
                 if sc["entailment"] > best_ent:
                     best_ent = sc["entailment"]
                     best_ent_ev = e_idx
-                if sc["contradiction"] > best_con:
+                if can_oppose[e_idx] and sc["contradiction"] > best_con:
                     best_con = sc["contradiction"]
                     best_con_ev = e_idx
+
+            single_best_ent = best_ent
+            joint_ent = joint_ent_scores.get(s_idx, 0.0)
+            used_joint_ent = False
+            if (
+                joint_pair_idxs is not None
+                and single_best_ent < self.faithfulness_threshold
+                and joint_ent >= self.faithfulness_threshold
+            ):
+                best_ent = joint_ent
+                used_joint_ent = True
 
             stance_floor = min(0.40, self.faithfulness_threshold)
             claim_ent_mass = 0.0
@@ -217,11 +320,19 @@ class RiskAdaptiveNLIGuard:
                     support_passages += 1
                     if e_val >= self.faithfulness_threshold:
                         entailed_indices.add(e_idx)
-                elif c_val >= stance_floor and c_val > e_val:
+                elif can_oppose[e_idx] and c_val >= stance_floor and c_val > e_val:
                     claim_con_mass += c_val
                     oppose_passages += 1
                     if c_val > self.contradict_threshold:
                         conflicting_indices.add(e_idx)
+
+            if used_joint_ent and joint_pair_idxs is not None:
+                for j_idx in joint_pair_idxs:
+                    if per_ev_con[j_idx] <= self.contradict_threshold:
+                        entailed_indices.add(j_idx)
+                if support_passages == 0 and joint_ent >= stance_floor:
+                    claim_ent_mass = max(claim_ent_mass, joint_ent)
+                    support_passages = 1
 
             if support_passages >= 1 and oppose_passages >= 1:
                 tot = claim_ent_mass + claim_con_mass
@@ -237,7 +348,7 @@ class RiskAdaptiveNLIGuard:
             elif best_ent >= self.faithfulness_threshold:
                 verdict = "supported"
                 supported_count += 1
-                if best_ent_ev >= 0:
+                if not used_joint_ent and best_ent_ev >= 0:
                     entailed_indices.add(best_ent_ev)
             else:
                 verdict = "unsupported"
@@ -255,21 +366,27 @@ class RiskAdaptiveNLIGuard:
         # Bidirectional sentence-level conflict entropy across query-relevant high-credibility top-4 passages
         max_ev_entropy = 0.0
         if full_verify and len(evidence) >= 2:
-            q_toks = content_tokens(query) if query else set()
-            cred_idxs = [
-                i for i, p in enumerate(evidence[:4])
-                if float(p.get("credibility", _default_credibility(p))) >= self.high_credibility
-                and float(p.get("rerank_score", 1.0)) >= 0.30
-                and (not q_toks or bool(content_tokens(_passage_text(p)) & q_toks))
-            ]
+            cred_idxs = []
+            for i, p in enumerate(evidence[:4]):
+                raw_cred = p.get("credibility")
+                cred = _default_credibility(p) if raw_cred is None else float(raw_cred)
+                raw_rr = p.get("rerank_score")
+                rr_val = 1.0 if raw_rr is None else float(raw_rr)
+                if (
+                    cred >= self.high_credibility
+                    and rr_val >= 0.30
+                    and ev_texts[i]
+                    and (not q_toks or bool(ev_toks[i] & q_toks))
+                ):
+                    cred_idxs.append(i)
             if len(cred_idxs) >= 2:
                 ev_pairs: List[Tuple[str, str]] = []
                 ev_pair_idxs: List[Tuple[int, int]] = []
                 for idx_a in range(len(cred_idxs)):
                     for idx_b in range(idx_a + 1, len(cred_idxs)):
                         i, j = cred_idxs[idx_a], cred_idxs[idx_b]
-                        ti, tj = _passage_text(evidence[i]), _passage_text(evidence[j])
-                        for sa, sb in collect_overlapping_sentence_pairs(ti, tj, query=query, max_sentences=8):
+                        ti, tj = ev_texts[i], ev_texts[j]
+                        for sa, sb in collect_overlapping_sentence_pairs(ti, tj, query=q_clean, max_sentences=8):
                             ev_pairs.append((sa, sb))
                             ev_pairs.append((sb, sa))
                             ev_pair_idxs.append((i, j))
@@ -281,8 +398,10 @@ class RiskAdaptiveNLIGuard:
                             ev_scores[2 * idx + 1]["contradiction"],
                         )
                         if bi_con > self.contradict_threshold:
-                            ki = float(evidence[i].get("credibility", _default_credibility(evidence[i])))
-                            kj = float(evidence[j].get("credibility", _default_credibility(evidence[j])))
+                            raw_ki = evidence[i].get("credibility")
+                            raw_kj = evidence[j].get("credibility")
+                            ki = _default_credibility(evidence[i]) if raw_ki is None else float(raw_ki)
+                            kj = _default_credibility(evidence[j]) if raw_kj is None else float(raw_kj)
                             h_ev = _binary_entropy(ki / (ki + kj)) if (ki + kj) > 0 else 0.0
                             if h_ev > max_ev_entropy:
                                 max_ev_entropy = h_ev
@@ -297,7 +416,7 @@ class RiskAdaptiveNLIGuard:
         is_high_risk = str(risk_level).lower() == "high"
         irreconcilable = disagreement_entropy >= self.disagreement_entropy_max
         insufficient = is_high_risk and (er < self.faithfulness_threshold or len(entailed_passages) == 0)
-        needs_repair = (unsupported_count > 0 or contradicted_count > 0) and not irreconcilable
+        needs_repair = (contradicted_count > 0 or (full_verify and unsupported_count > 0)) and not irreconcilable
         should_abstain = is_high_risk and (irreconcilable or insufficient or contradicted_count > 0)
 
         if not should_abstain:
@@ -330,12 +449,27 @@ class RiskAdaptiveNLIGuard:
         query: str,
         draft_answer: str,
         entailed_passages: List[Dict[str, Any]],
+        max_chars_per_doc: int = 1200,
+        max_total_chars: int = 9000,
     ) -> str:
         """Build constrained regeneration prompt restricted strictly to entailed evidence."""
         ev_lines = []
+        remaining = max(500, max_total_chars)
         for idx, p in enumerate(entailed_passages):
+            if remaining <= 0:
+                break
             tag = _format_source_tag(p, idx)
-            ev_lines.append(f"{tag} {p.get('text', '').strip()}")
+            title = str(p.get("title") or "").strip()
+            header = f"{tag} ({title})" if title else tag
+            doc_budget = min(max_chars_per_doc, max(0, remaining - len(header) - 2))
+            if doc_budget <= 0:
+                break
+            body = (str(p.get("text") or "").strip() or str(p.get("snippet") or "").strip())[:doc_budget]
+            if not body:
+                continue
+            entry = f"{header}: {body}"
+            ev_lines.append(entry)
+            remaining -= len(entry) + 1
         evidence_block = "\n".join(ev_lines) if ev_lines else "No verified passages available."
 
         return (
@@ -371,7 +505,7 @@ class RiskAdaptiveNLIGuard:
                 "tag": _format_source_tag(p, idx),
                 "title": p.get("title", ""),
                 "timestamp": p.get("timestamp"),
-                "snippet": str(p.get("text", ""))[:300],
+                "snippet": (str(p.get("text") or "").strip() or str(p.get("snippet") or "").strip())[:300],
             }
             if _is_web_passage(p):
                 entry["url"] = p.get("url", "")
@@ -445,10 +579,14 @@ class RiskAdaptiveNLIGuard:
                 web_triggered=web_triggered,
                 local_conflict=local_conflict,
             )
-            if (
-                re_check["contradicted_count"] <= first_check["contradicted_count"]
+            improved = (
+                re_check["contradicted_count"] < first_check["contradicted_count"]
                 and re_check["er"] >= first_check["er"]
-            ):
+            ) or (
+                re_check["contradicted_count"] <= first_check["contradicted_count"]
+                and re_check["er"] > first_check["er"]
+            )
+            if improved:
                 final_answer = repaired_answer
                 final_check = re_check
 

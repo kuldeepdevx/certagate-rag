@@ -159,9 +159,11 @@ class CertaGateRAG:
 
         # Function 2: Cached Web Fallback + Trust Filter + Temporal Eviction + Unified Rerank
         web_called = False
+        web_attempted = bool(gate_out["trigger_web"])
         raw_web_count = 0
         web_stats: Dict[str, Any] = {
             "web_called": False,
+            "web_attempted": web_attempted,
             "raw_web_count": 0,
             "poison_blocked": 0,
             "low_cred_dropped": 0,
@@ -182,7 +184,12 @@ class CertaGateRAG:
                 web_called = False
             raw_web_count = len(web_items)
 
-            if enable_web_filter:
+            if web_items_override is not None and not web_items:
+                final_evidence = list(local_passages[:k])
+                web_stats["web_called"] = web_called
+                web_stats["web_attempted"] = web_attempted
+                web_stats["raw_web_count"] = 0
+            elif enable_web_filter:
                 wf_out = self.web_filter.merge_and_rerank(
                     query=query,
                     local_passages=local_passages,
@@ -194,6 +201,7 @@ class CertaGateRAG:
                 final_evidence = wf_out["final_evidence"]
                 web_stats = {
                     "web_called": web_called,
+                    "web_attempted": web_attempted,
                     "raw_web_count": raw_web_count,
                     "poison_blocked": wf_out["poison_blocked"],
                     "low_cred_dropped": wf_out["low_cred_dropped"],
@@ -218,6 +226,7 @@ class CertaGateRAG:
                     else list(local_passages[:k])
                 )
                 web_stats["web_called"] = web_called
+                web_stats["web_attempted"] = web_attempted
                 web_stats["raw_web_count"] = raw_web_count
         else:
             final_evidence = local_passages
@@ -232,12 +241,8 @@ class CertaGateRAG:
             token_usage["total_tokens"] += gen["total_tokens"]
             return gen["text"]
 
-        draft_prompt = build_rag_prompt(query, final_evidence)
-        draft_answer = _tracked_generate(draft_prompt)
-
-        # Function 3: Risk-Adaptive NLI Guard, 1-Step Repair & Side-by-Side Abstention
-        if enable_verification:
-            local_conflict = "local_conflict" in gate_out["reasons"]
+        if not final_evidence and enable_verification:
+            draft_answer = ""
             guard_out = self.nli_guard.guard_and_repair(
                 query=query,
                 draft_answer=draft_answer,
@@ -245,7 +250,7 @@ class CertaGateRAG:
                 generate_fn=_tracked_generate,
                 risk_level=risk_level,
                 web_triggered=web_called,
-                local_conflict=local_conflict,
+                local_conflict="local_conflict" in gate_out["reasons"],
             )
             status = guard_out["status"]
             final_answer = guard_out["final_answer"]
@@ -253,11 +258,32 @@ class CertaGateRAG:
             repair_attempted = guard_out["repair_attempted"]
             verification_info = guard_out["verification"]
         else:
-            status = "answered"
-            final_answer = draft_answer
-            abstention_card = None
-            repair_attempted = False
-            verification_info = {"mode": "disabled"}
+            draft_prompt = build_rag_prompt(query, final_evidence)
+            draft_answer = _tracked_generate(draft_prompt)
+
+            # Function 3: Risk-Adaptive NLI Guard, 1-Step Repair & Side-by-Side Abstention
+            if enable_verification:
+                local_conflict = "local_conflict" in gate_out["reasons"]
+                guard_out = self.nli_guard.guard_and_repair(
+                    query=query,
+                    draft_answer=draft_answer,
+                    evidence=final_evidence,
+                    generate_fn=_tracked_generate,
+                    risk_level=risk_level,
+                    web_triggered=web_called,
+                    local_conflict=local_conflict,
+                )
+                status = guard_out["status"]
+                final_answer = guard_out["final_answer"]
+                abstention_card = guard_out["abstention_card"]
+                repair_attempted = guard_out["repair_attempted"]
+                verification_info = guard_out["verification"]
+            else:
+                status = "answered"
+                final_answer = draft_answer
+                abstention_card = None
+                repair_attempted = False
+                verification_info = {"mode": "disabled"}
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
 

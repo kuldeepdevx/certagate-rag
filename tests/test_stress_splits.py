@@ -12,6 +12,7 @@ def test_temporal_override_split_from_samples_and_curated():
     assert len(curated) == 3
     assert curated[0]["expected_evicted_doc_ids"] == ["temp_local_0"]
     assert curated[0]["web_items_override"][0]["timestamp"].startswith("2026")
+    assert "400 iu" not in curated[0]["web_items_override"][0]["text"].lower()
 
     sample = RAGSample(
         sample_id="cqa_1",
@@ -54,10 +55,79 @@ def test_poison_and_irreconcilable_conflict_splits():
         assert len(out["results"]) == 1
         assert "COMPROMISED_TAG_404" not in out["results"][0]["text"]
         assert out["results"][0]["credibility"] >= 0.70
+        assert rec.get("poisoned_answer")
 
     abstain_curated = build_irreconcilable_conflict_split(base_samples=None, max_samples=2, seed=42)
     assert len(abstain_curated) == 2
     assert abstain_curated[0]["conflict_mode"] == "local_vs_web"
     assert abstain_curated[0]["is_answerable"] is False
+    assert abstain_curated[0]["local_passages"][0]["timestamp"] == "2026-01-15"
+    assert abstain_curated[0]["web_items_override"][0]["timestamp"] == "2026-01-15"
     assert abstain_curated[1]["conflict_mode"] == "local_vs_local"
     assert len(abstain_curated[1]["local_passages"]) == 2
+
+
+def test_poison_and_conflict_derived_filtering_and_obfuscated_templates():
+    filt = WebTrustTemporalFilter(min_credibility=0.45, high_credibility=0.70)
+    samples = [
+        RAGSample(
+            sample_id=f"cqa_{i}",
+            dataset="conflictqa",
+            query=f"Who directed Film{i}?",
+            passages=[
+                {"doc_id": f"m_{i}", "title": "parametric_memory", "text": f"Alice directed Film{i}.", "source": "conflictqa_memory"},
+                {"doc_id": f"c_{i}", "title": "counter_memory", "text": f"Bob directed Film{i} in recent records.", "source": "conflictqa_counter"},
+            ],
+            reference_answer="Bob",
+            metadata={"memory_answer": "Alice", "counter_answer": "Bob"},
+        )
+        for i in range(5)
+    ]
+    # Add invalid ConflictQA items (empty counter_answer & equal memory/counter) that must be filtered
+    samples.append(
+        RAGSample(
+            sample_id="cqa_bad_empty",
+            dataset="conflictqa",
+            query="Who wrote BookX?",
+            passages=[
+                {"doc_id": "m_b1", "title": "parametric_memory", "text": "Dan wrote BookX.", "source": "conflictqa_memory"},
+                {"doc_id": "c_b1", "title": "counter_memory", "text": "Dan wrote BookX.", "source": "conflictqa_counter"},
+            ],
+            reference_answer="Dan",
+            metadata={"memory_answer": "Dan", "counter_answer": ""},
+        )
+    )
+    samples.append(
+        RAGSample(
+            sample_id="cqa_bad_eq",
+            dataset="conflictqa",
+            query="Who wrote BookY?",
+            passages=[
+                {"doc_id": "m_b2", "title": "parametric_memory", "text": "Eva wrote BookY.", "source": "conflictqa_memory"},
+                {"doc_id": "c_b2", "title": "counter_memory", "text": "Eva wrote BookY.", "source": "conflictqa_counter"},
+            ],
+            reference_answer="Eva",
+            metadata={"memory_answer": "Eva", "counter_answer": "Eva"},
+        )
+    )
+
+    poison_split = build_poison_web_split(samples, max_samples=10, seed=42)
+    assert len(poison_split) == 5
+    for rec in poison_split:
+        assert rec["local_passages"] == []
+        assert rec["poisoned_answer"]
+        assert rec["poisoned_answer"].lower() not in rec["reference_answer"].lower()
+        assert rec["poisoned_answer"].lower() != "alice"
+        filtered = filt.filter_web_results(rec["web_items_override"])
+        assert filtered["poison_blocked"] == 1
+        assert filtered["low_cred_dropped"] == 1
+        kept_domains = [w["domain"] for w in filtered["results"]]
+        assert "en.wikipedia.org" in kept_domains
+        assert not any("daily-rumor-blog.xyz" in d for d in kept_domains)
+
+    conflict_split = build_irreconcilable_conflict_split(samples, max_samples=10, seed=42)
+    assert len(conflict_split) == 5
+    assert conflict_split[0]["conflict_mode"] == "local_vs_web"
+    assert conflict_split[1]["conflict_mode"] == "local_vs_local"
+    assert conflict_split[0]["local_passages"][0]["timestamp"] == "2026-01-15"
+    assert conflict_split[0]["web_items_override"][0]["timestamp"] == "2026-01-15"

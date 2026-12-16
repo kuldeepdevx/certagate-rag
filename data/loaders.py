@@ -20,10 +20,21 @@ class RAGSample:
 
 
 def _deterministic_indices(total: int, max_samples: Optional[int], seed: int) -> List[int]:
+    if max_samples is not None and max_samples <= 0:
+        return []
     if max_samples is None or max_samples >= total:
         return list(range(total))
     rng = random.Random(seed)
     return sorted(rng.sample(range(total), max_samples))
+
+
+def _unwrap_str(val: Any) -> str:
+    """Normalize a string or list field into a stripped string."""
+    if val is None:
+        return ""
+    if isinstance(val, (list, tuple)):
+        return next((str(x).strip() for x in val if x is not None and str(x).strip()), "")
+    return str(val).strip()
 
 
 def _deterministic_sample(items: List[Any], max_samples: Optional[int], seed: int) -> List[Any]:
@@ -171,7 +182,13 @@ def load_ragtruth(
         src = sources.get(str(row["source_id"]), {})
         raw_info = src.get("source_info", "")
         if isinstance(raw_info, dict):
-            context_text = raw_info.get("passages", "") or json.dumps(raw_info)
+            raw_passages = raw_info.get("passages", "")
+            if isinstance(raw_passages, list):
+                context_text = "\n".join(str(p) for p in raw_passages if p is not None).strip()
+            else:
+                context_text = str(raw_passages or "")
+            if not context_text:
+                context_text = json.dumps(raw_info)
             clean_query = raw_info.get("question") or str(row.get("prompt", ""))
         else:
             context_text = str(raw_info)
@@ -268,13 +285,11 @@ def load_conflictqa(
             })
 
         gt = row.get("ground_truth", [])
-        ref = gt[0] if isinstance(gt, list) and gt else str(gt or "")
+        ref = _unwrap_str(gt)
         raw_c_ans = row.get("counter_answer")
-        counter_ans = (
-            str(raw_c_ans).strip()
-            if (raw_c_ans is not None and str(raw_c_ans).strip())
-            else ref
-        )
+        c_ans_str = _unwrap_str(raw_c_ans)
+        counter_ans = c_ans_str if c_ans_str else ref
+        mem_ans_str = _unwrap_str(row.get("memory_answer", ""))
 
         samples.append(
             RAGSample(
@@ -285,8 +300,8 @@ def load_conflictqa(
                 reference_answer=counter_ans,
                 metadata={
                     "ground_truth": gt,
-                    "memory_answer": row.get("memory_answer", ""),
-                    "counter_answer": raw_c_ans if raw_c_ans is not None else "",
+                    "memory_answer": mem_ans_str,
+                    "counter_answer": c_ans_str,
                     "popularity": row.get("popularity", 0),
                 },
             )

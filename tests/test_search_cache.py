@@ -33,6 +33,8 @@ def test_web_search_cache_roundtrip(tmp_path: Path):
 def test_search_cache_null_url_and_empty_query(tmp_path: Path):
     cache = WebSearchCache(db_path=str(tmp_path / "cache.db"))
     assert cache._extract_domain(None) == ""
+    assert cache._cache_key("   ", fetch_full_text=True) == ""
+    assert cache.get_cached("   ", fetch_full_text=True) is None
     assert cache.search("   ") == []
     cache.set_cached("q1", [])
     assert cache.get_cached("q1") is None

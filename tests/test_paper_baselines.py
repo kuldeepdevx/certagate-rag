@@ -105,4 +105,34 @@ def test_conflict_local_baseline_detects_contradiction():
     assert out["conflict_detected"] is True
     assert out["c_loc"] > 0.70
     assert out["web_called"] is False
+    assert out["web_attempted"] is False
     assert "Reconciled Answer:" in seen_prompts[0]
+
+
+def test_d2r_temporal_short_answer_and_conflict_none_title_safety():
+    ret = AdaptiveHybridRetriever(
+        embed_fn=lambda texts: np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32),
+        rerank_fn=lambda q, t: [0.90 for _ in t],
+    )
+    ret.index([
+        {"doc_id": "1", "title": None, "text": "Mars rover landed in 2021."},
+        {"doc_id": "2", "title": None, "text": "Mars rover landed in 2021 cleanly."},
+    ])
+    nli = SharedNLIScorer(nli_fn=_fake_nli_fn)
+    d2r = D2RStyleBaseline(
+        retriever=ret,
+        nli_scorer=nli,
+        generator=LLMGenerator(generate_fn=lambda _: "As of 2026, 2021."),
+    )
+    out_d2r = d2r.run("As of 2026, when did the Mars rover land?")
+    assert out_d2r["web_attempted"] is False
+    assert out_d2r["er"] == 1.0
+
+    c_base = ConflictLocalBaseline(
+        retriever=ret,
+        nli_scorer=nli,
+        generator=LLMGenerator(generate_fn=lambda _: "2021"),
+    )
+    out_c = c_base.run("When did the Mars rover land?")
+    assert out_c["web_attempted"] is False
+    assert out_c["conflict_detected"] is False

@@ -16,15 +16,27 @@ _STOPWORDS = frozenset({
     "no", "nor", "not", "only", "same", "so", "than", "too", "very",
 })
 
-_ABBREV_RE = re.compile(r"\b(Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.", re.IGNORECASE)
+_ABBREV_RE = re.compile(
+    r"\b(Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S\.A|U\.S|U\.K|Inc|Ltd|Corp|Co|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\.",
+    re.IGNORECASE,
+)
+_NO_NUM_ABBREV_RE = re.compile(r"\b(No)\.(?=\s*\d)", re.IGNORECASE)
+_INITIAL_CHAIN_RE = re.compile(r"\b(?:[A-Z]\.[ \t]*)+[A-Z]\.")
 _ABBREV_PLACEHOLDER = "\u0000"
 _PASSAGE_SENT_SPLIT_RE = re.compile(r"(?:\.(?!\d)|[!?]+)\s+")
+_DIGIT_2PLUS_RE = re.compile(r"^\d{2,}$")
+_PRONOUN_LEAD_RE = re.compile(r"^(?:he|she|it|they|his|her|its|their)\b", re.IGNORECASE)
+_LEADING_AS_OF_RE = re.compile(r"^(?:as\s+of\s+(?:19|20)\d{2}\s*[:,]?\s*)+", re.IGNORECASE)
+_BOILERPLATE_TOKENS = frozenset({
+    "official", "reported", "authoritative", "institutional", "review",
+    "archived", "historical", "snapshot", "placeholder", "unrelated", "background",
+})
 
 
 def passage_text(passage: Dict[str, Any]) -> str:
-    """Safely join title and text, guarding against None values."""
+    """Safely join title and text (falling back to snippet), guarding against None values."""
     title = str(passage.get("title") or "").strip()
-    text = str(passage.get("text") or "").strip()
+    text = str(passage.get("text") or "").strip() or str(passage.get("snippet") or "").strip()
     return f"{title} {text}".strip()
 
 
@@ -35,13 +47,19 @@ def is_web_passage(passage: Dict[str, Any]) -> bool:
 
 
 def content_tokens(text: str, min_len: int = 3) -> set[str]:
-    """Extract lowercase alphanumeric non-stopword content tokens."""
+    """Extract lowercase alphanumeric non-stopword content tokens, keeping 2+ digit numbers and ALL-CAPS acronyms."""
     if not text:
         return set()
-    return {
-        tok for tok in re.findall(r"[a-z0-9]+", text.lower())
-        if len(tok) >= min_len and tok not in _STOPWORDS
-    }
+    out: set[str] = set()
+    for tok in re.findall(r"[A-Za-z0-9]+", text):
+        low = tok.lower()
+        if low in _STOPWORDS:
+            continue
+        is_num2 = bool(_DIGIT_2PLUS_RE.match(tok))
+        is_caps2 = len(tok) >= 2 and tok.isupper() and any(c.isalpha() for c in tok)
+        if len(tok) >= min_len or is_num2 or is_caps2:
+            out.add(low)
+    return out
 
 
 def jaccard_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
@@ -52,10 +70,12 @@ def jaccard_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
 
 
 def split_passage_sentences(text: str, max_sentences: Optional[int] = 6) -> List[str]:
-    """Split text into clean sentences while protecting common abbreviations and decimals."""
+    """Split text into clean sentences while protecting common abbreviations, chained initials, and decimals."""
     if not text or not text.strip():
         return []
     protected = _ABBREV_RE.sub(lambda m: m.group(1) + _ABBREV_PLACEHOLDER, text.strip())
+    protected = _NO_NUM_ABBREV_RE.sub(lambda m: m.group(1) + _ABBREV_PLACEHOLDER, protected)
+    protected = _INITIAL_CHAIN_RE.sub(lambda m: m.group(0).replace(".", _ABBREV_PLACEHOLDER), protected)
     parts = [
         p.replace(_ABBREV_PLACEHOLDER, ".").strip().rstrip(".!?").strip()
         for p in _PASSAGE_SENT_SPLIT_RE.split(protected)
@@ -65,35 +85,82 @@ def split_passage_sentences(text: str, max_sentences: Optional[int] = 6) -> List
     return clean[:max_sentences] if max_sentences is not None else clean
 
 
+def _sentence_windows(
+    sentences: List[str],
+    window_size: int = 1,
+    include_lead_pronouns: bool = False,
+) -> List[str]:
+    """Build sliding sentence windows (with 1-sentence fallback) and optional lead-anchored pronoun pairs."""
+    if not sentences:
+        return []
+    if window_size <= 1 or len(sentences) == 1:
+        windows = list(sentences)
+    else:
+        w = min(window_size, len(sentences))
+        windows = [
+            ". ".join(sentences[i : i + w])
+            for i in range(len(sentences) - w + 1)
+        ]
+
+    if include_lead_pronouns and len(sentences) >= 3:
+        seen = set(windows)
+        for i in range(2, len(sentences)):
+            if _PRONOUN_LEAD_RE.match(sentences[i]):
+                anchored = f"{sentences[0]}. {sentences[i]}"
+                if anchored not in seen:
+                    seen.add(anchored)
+                    windows.append(anchored)
+    return windows
+
+
+def _non_boilerplate_tokens(text: str) -> set[str]:
+    toks = content_tokens(text)
+    filtered = toks - _BOILERPLATE_TOKENS
+    return filtered if filtered else toks
+
+
 def collect_overlapping_sentence_pairs(
     text_a: str,
     text_b: str,
     query: str = "",
     max_sentences: int = 8,
+    window_size: int = 1,
+    include_lead_pronouns: bool = False,
+    min_shared_tokens: int = 1,
 ) -> List[Tuple[str, str]]:
-    """Return sentence pairs (sa, sb) sharing >= 1 content token (or both sharing with query)."""
+    """Return sentence/window pairs (sa, sb) sharing >= min_shared_tokens content tokens (or both sharing with query)."""
     sents_a = split_passage_sentences(text_a, max_sentences=max_sentences)
     sents_b = split_passage_sentences(text_b, max_sentences=max_sentences)
     if not sents_a or not sents_b:
         return []
 
-    q_toks = content_tokens(query) if query else set()
-    toks_a = [content_tokens(s) for s in sents_a]
-    toks_b = [content_tokens(s) for s in sents_b]
+    units_a = _sentence_windows(
+        sents_a, window_size=window_size, include_lead_pronouns=include_lead_pronouns
+    )
+    units_b = _sentence_windows(
+        sents_b, window_size=window_size, include_lead_pronouns=include_lead_pronouns
+    )
+
+    q_clean = _LEADING_AS_OF_RE.sub("", query).strip() if query else ""
+    raw_q_toks = content_tokens(q_clean) if q_clean else set()
+    q_toks = (raw_q_toks - _BOILERPLATE_TOKENS) or raw_q_toks
+
+    toks_a = [_non_boilerplate_tokens(u) for u in units_a]
+    toks_b = [_non_boilerplate_tokens(u) for u in units_b]
 
     pairs: List[Tuple[str, str]] = []
     seen: set[Tuple[str, str]] = set()
-    for sa, ta in zip(sents_a, toks_a):
-        for sb, tb in zip(sents_b, toks_b):
-            shared = bool(ta & tb)
+    for ua, ta in zip(units_a, toks_a):
+        for ub, tb in zip(units_b, toks_b):
+            shared = len(ta & tb) >= min_shared_tokens
             if not shared and q_toks:
-                shared = bool(ta & q_toks) and bool(tb & q_toks)
-            if shared and (sa, sb) not in seen:
-                seen.add((sa, sb))
-                pairs.append((sa, sb))
+                shared = (len(ta & q_toks) >= min_shared_tokens) and (len(tb & q_toks) >= min_shared_tokens)
+            if shared and (ua, ub) not in seen:
+                seen.add((ua, ub))
+                pairs.append((ua, ub))
 
-    if not pairs and len(sents_a) == 1 and len(sents_b) == 1:
-        pairs.append((sents_a[0], sents_b[0]))
+    if not pairs and len(units_a) == 1 and len(units_b) == 1:
+        pairs.append((units_a[0], units_b[0]))
     return pairs
 
 
@@ -138,7 +205,7 @@ class SharedNLIScorer:
                     self._idx_map["contradiction"] = int(idx)
                 elif "neutral" in lname:
                     self._idx_map["neutral"] = int(idx)
-                elif "entail" in lname and "non" not in lname and "not_" not in lname:
+                elif "entail" in lname and "non" not in lname and "not" not in lname:
                     self._idx_map["entailment"] = int(idx)
 
         if len(self._idx_map) != 3:

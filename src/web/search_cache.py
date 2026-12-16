@@ -43,6 +43,8 @@ class WebSearchCache:
 
     def _cache_key(self, query: str, fetch_full_text: Optional[bool] = None) -> str:
         norm = " ".join(query.strip().lower().split())
+        if not norm:
+            return ""
         if fetch_full_text is None:
             return norm
         return f"{norm}||k={self.max_results}||full={int(fetch_full_text)}"

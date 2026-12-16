@@ -23,6 +23,8 @@ def _sigmoid(x: float) -> float:
 def _minmax_norm(scores: np.ndarray) -> np.ndarray:
     if scores.size == 0:
         return scores
+    if scores.size == 1:
+        return np.asarray([1.0 if float(scores[0]) > 0.0 else 0.0], dtype=np.float32)
     min_s = float(scores.min())
     max_s = float(scores.max())
     if max_s - min_s < 1e-9:
@@ -152,7 +154,7 @@ class AdaptiveHybridRetriever:
         special_count = 0
         for idx, tok in enumerate(raw_tokens):
             has_digit_or_sym = any(c.isdigit() or c in "-_." for c in tok)
-            is_upper_or_inner_cap = tok.isupper() or (idx > 0 and tok[0].isupper())
+            is_upper_or_inner_cap = (len(tok) >= 2 and tok.isupper()) or (idx > 0 and tok[0].isupper())
             if has_digit_or_sym or is_upper_or_inner_cap:
                 special_count += 1
         entity_ratio = special_count / len(raw_tokens)

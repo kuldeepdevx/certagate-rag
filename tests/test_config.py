@@ -12,6 +12,7 @@ def test_default_config_valid():
     assert cfg["project"]["name"] == "CertaGate-RAG"
     assert 0.0 < cfg["gates"]["coverage_threshold"] < 1.0
     assert 0.0 < cfg["gates"]["local_conflict_threshold"] < 1.0
+    assert 0.0 < cfg["web_filter"]["supersession_contradict_threshold"] < 1.0
 
     weights = cfg["web_filter"]["weights"]
     assert abs(sum(weights.values()) - 1.0) < 1e-6

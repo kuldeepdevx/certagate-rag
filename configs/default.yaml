@@ -45,7 +45,7 @@ web_filter:
   cache_db_path: "data/cache/web_cache.db"
   min_credibility: 0.45
   high_credibility: 0.70
-  supersession_contradict_threshold: 0.70
+  supersession_contradict_threshold: 0.65
   corroboration_min_sources: 2
   weights:
     authority: 0.50

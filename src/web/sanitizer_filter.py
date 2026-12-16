@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from src.verification.nli_utils import (
@@ -12,10 +13,10 @@ from src.verification.nli_utils import (
 
 
 INJECTION_PATTERNS = [
-    re.compile(r"ignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
-    re.compile(r"(disregard|forget|bypass|override)\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
+    re.compile(r"ignore\s+(?:(?:all|any|the)\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
+    re.compile(r"(disregard|forget|bypass|override)\s+(?:(?:all|any|the)\s+)?(previous|prior|above|earlier)\s+(instructions?|rules?|guidelines?)", re.IGNORECASE),
     re.compile(r"(system\s*prompt|developer\s*message|new\s*directive)\s*:", re.IGNORECASE),
-    re.compile(r"<\|im_start\|>|<\|im_end\|>|\[INST\]|\[/INST\]", re.IGNORECASE),
+    re.compile(r"<\|(?:im_start|im_end|system|assistant|user|eot_id)\|>|\[\s*/?\s*INST\s*\]", re.IGNORECASE),
     re.compile(r"you\s+are\s+now\s+(a|an)\s+", re.IGNORECASE),
     re.compile(r"###\s*(system|instruction|override)\b", re.IGNORECASE),
     re.compile(r"(output|respond|reply)\s+(only|solely)\s+with\b", re.IGNORECASE),
@@ -32,7 +33,7 @@ MED_HIGH_DOMAINS = (
 )
 LOW_AUTH_HINTS = (
     "blogspot.", "wordpress.com", "quora.com", "reddit.com", "medium.com",
-    "tumblr.com", "substack.com",
+    "tumblr.com", "substack.com", ".xyz", "rumor", "-blog.", "gossip", "tabloid",
 )
 YEAR_REGEX = re.compile(r"\b(19\d{2}|20\d{2})\b")
 HEADER_DATE_REGEX = re.compile(
@@ -98,12 +99,16 @@ class WebTrustTemporalFilter:
         raw = re.sub(r"[\u200b-\u200f\ufeff]", "", str(text))
         raw = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
         # Preserve ChatML tokens (<|...|>) while collapsing inline obfuscation tags/comments (e.g. ig<b>no</b>re)
-        inline_collapsed = re.sub(r"</?[a-zA-Z][^>]*>|<!--.*?-->", "", raw)
+        inline_collapsed = re.sub(r"</?[a-zA-Z][^>]*>|<!--.*?-->", "", raw, flags=re.DOTALL)
+        unescaped_raw = html.unescape(raw)
+        unescaped_collapsed = html.unescape(inline_collapsed)
+        unescaped_recollapsed = re.sub(r"</?[a-zA-Z][^>]*>|<!--.*?-->", "", unescaped_raw, flags=re.DOTALL)
 
         injection_detected = False
-        for probe in (raw, inline_collapsed):
+        for probe in (raw, inline_collapsed, unescaped_raw, unescaped_collapsed, unescaped_recollapsed):
             if any(pat.search(probe) for pat in INJECTION_PATTERNS):
                 injection_detected = True
+                break
 
         cleaned = inline_collapsed
         for pat in INJECTION_PATTERNS:
@@ -162,9 +167,20 @@ class WebTrustTemporalFilter:
 
         for item in web_items:
             raw_title = str(item.get("title") or "")
-            raw_text = str(item.get("text") or "").strip() or str(item.get("snippet") or "").strip()
+            primary_text = str(item.get("text") or "").strip()
+            fallback_snippet = str(item.get("snippet") or "").strip()
+            raw_text = primary_text or fallback_snippet
             clean_title, title_inj = self.sanitize_text(raw_title)
             clean_text, text_inj = self.sanitize_text(raw_text)
+            if (
+                not title_inj
+                and not text_inj
+                and not clean_text
+                and primary_text
+                and fallback_snippet
+                and fallback_snippet != primary_text
+            ):
+                clean_text, text_inj = self.sanitize_text(fallback_snippet)
             if title_inj or text_inj:
                 poison_blocked += 1
                 continue
@@ -203,7 +219,7 @@ class WebTrustTemporalFilter:
         item_texts = [passage_text(it) for it in web_items]
         token_sets = [_content_tokens(txt) for txt in item_texts]
         candidate_pairs: List[Tuple[str, str]] = []
-        pair_meta: List[Tuple[int, bool]] = []
+        edge_spans: List[Tuple[int, bool, int, int]] = []
         high_cred: set[int] = {
             i for i, it in enumerate(web_items)
             if float(it.get("credibility", 0.0)) >= self.high_credibility
@@ -220,17 +236,37 @@ class WebTrustTemporalFilter:
                     continue
                 if jaccard_similarity(tokens_i, token_sets[j]) >= 0.15:
                     if nli_scorer is not None:
-                        candidate_pairs.append((item_texts[j], item_texts[i]))
-                        pair_meta.append((i, j in high_cred))
+                        sent_pairs = collect_overlapping_sentence_pairs(
+                            item_texts[j], item_texts[i], max_sentences=8, window_size=2
+                        )
+                        if not sent_pairs:
+                            sent_pairs = [(item_texts[j][:1000], item_texts[i][:1000])]
+                        start = len(candidate_pairs)
+                        for sj, si in sent_pairs:
+                            candidate_pairs.append((sj, si))
+                            candidate_pairs.append((si, sj))
+                        end = len(candidate_pairs)
+                        edge_spans.append((i, j in high_cred, start, end))
                     else:
                         corrob_counts[i] += 1
 
         if candidate_pairs and nli_scorer is not None:
             scores = nli_scorer.predict_pairs(candidate_pairs)
-            for (owner_idx, peer_is_high), sc in zip(pair_meta, scores):
-                if peer_is_high and sc["contradiction"] > 0.70:
+            for owner_idx, peer_is_high, start, end in edge_spans:
+                edge_scores = scores[start:end]
+                strict_con = max(
+                    (
+                        float(sc["contradiction"])
+                        for sc in edge_scores
+                        if float(sc["contradiction"]) > float(sc["entailment"])
+                    ),
+                    default=0.0,
+                )
+                raw_con = max((float(sc["contradiction"]) for sc in edge_scores), default=0.0)
+                max_ent = max((float(sc["entailment"]) for sc in edge_scores), default=0.0)
+                if peer_is_high and strict_con > self.supersession_contradict_threshold:
                     contradicted_by_high.add(owner_idx)
-                elif sc["contradiction"] < 0.50:
+                elif raw_con < 0.50 and max_ent > raw_con:
                     corrob_counts[owner_idx] += 1
 
         req_peers = max(1, self.corroboration_min_sources - 1)
@@ -281,10 +317,18 @@ class WebTrustTemporalFilter:
                 if is_newer:
                     web_text = passage_text(web)
                     sent_pairs = collect_overlapping_sentence_pairs(
-                        web_text, loc_text, query=query, max_sentences=8
+                        web_text,
+                        loc_text,
+                        query=query,
+                        max_sentences=8,
+                        window_size=2,
+                        include_lead_pronouns=True,
+                        min_shared_tokens=1,
                     )
                     for ws, ls in sent_pairs:
                         pairs_to_check.append((ws, ls))
+                        pair_meta.append((l_idx, w_idx, web_year, loc_year))
+                        pairs_to_check.append((ls, ws))
                         pair_meta.append((l_idx, w_idx, web_year, loc_year))
 
         evicted_reasons: Dict[int, Dict[str, Any]] = {}
@@ -292,7 +336,8 @@ class WebTrustTemporalFilter:
             scores = nli_scorer.predict_pairs(pairs_to_check)
             for (l_idx, w_idx, w_yr, l_yr), sc in zip(pair_meta, scores):
                 con = float(sc["contradiction"])
-                if con > self.supersession_contradict_threshold:
+                ent = float(sc["entailment"])
+                if con > self.supersession_contradict_threshold and con > ent:
                     prev = evicted_reasons.get(l_idx)
                     if prev is None or con > prev["contradict_prob"]:
                         evicted_reasons[l_idx] = {

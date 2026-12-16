@@ -1,5 +1,11 @@
 from src.gates.dual_gate import DualSufficiencyGate
-from src.verification.nli_utils import SharedNLIScorer
+from src.verification.nli_utils import (
+    SharedNLIScorer,
+    collect_overlapping_sentence_pairs,
+    content_tokens,
+    passage_text,
+    split_passage_sentences,
+)
 
 
 def _mock_nli(pairs):
@@ -93,3 +99,39 @@ def test_no_double_sigmoid_and_undated_staleness():
         ],
     )
     assert res_rank2["tau_stale"] is True
+
+
+def test_nan_clamp_and_nli_utils_token_and_sentence_guards():
+    scorer = SharedNLIScorer(
+        nli_fn=lambda pairs: [{"entailment": 0.1, "contradiction": 0.05, "neutral": 0.85} for _ in pairs]
+    )
+    gate = DualSufficiencyGate(
+        nli_scorer=scorer,
+        coverage_threshold=0.45,
+        relevance_fn=lambda q, texts: [float("nan") for _ in texts],
+    )
+    res_nan = gate.evaluate("What is X?", [{"title": "T", "text": "Some text."}])
+    assert res_nan["eq"] == 0.0
+    assert "insufficient_coverage" in res_nan["reasons"]
+
+    assert passage_text({"title": "Web", "text": "", "snippet": "Fallback snippet."}) == "Web Fallback snippet."
+
+    toks = content_tokens("US dose is 50 mg or 18 IU; IT IS NO problem.")
+    assert {"us", "50", "18", "iu"}.issubset(toks)
+    assert not ({"it", "is", "no"} & toks)
+
+    sents_abbrev = split_passage_sentences("U.S. policy at Acme Inc. changed in Jan. 2026. Vitamin D. It helps.")
+    assert sents_abbrev == ["U.S. policy at Acme Inc. changed in Jan. 2026", "Vitamin D", "It helps"]
+
+    sents_chain = split_passage_sentences("George H. W. Bush spoke. Next he left.")
+    assert len(sents_chain) == 2
+
+    pairs = collect_overlapping_sentence_pairs(
+        "Alice leads ExampleCorp.",
+        "Official 2026 verified update confirming the current factual record: Bob was appointed CEO of ExampleCorp. Reported by authoritative institutional review.",
+        query="As of 2026, who is CEO of ExampleCorp?",
+        window_size=2,
+        include_lead_pronouns=True,
+        min_shared_tokens=1,
+    )
+    assert len(pairs) == 1

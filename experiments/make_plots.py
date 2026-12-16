@@ -24,21 +24,34 @@ def plot_correct_refusal_wrong(
     dataset_label: str = "Temporal Override",
 ) -> None:
     systems = list(metrics_map.keys())
-    correct = [metrics_map[s]["correct_pct"]["mean"] for s in systems]
-    refusal = [metrics_map[s]["valid_refusal_pct"]["mean"] for s in systems]
-    wrong = [metrics_map[s]["wrong_pct"]["mean"] for s in systems]
+    correct = [float(metrics_map[s].get("correct_pct", {}).get("mean", 0.0)) for s in systems]
+    refusal = [float(metrics_map[s].get("valid_refusal_pct", {}).get("mean", 0.0)) for s in systems]
+    wrong = [float(metrics_map[s].get("wrong_pct", {}).get("mean", 0.0)) for s in systems]
+    false_refusal = [
+        max(
+            0.0,
+            min(
+                float(metrics_map[s].get("false_refusal_pct", {}).get("mean", 0.0)),
+                100.0 - c - r - w,
+            ),
+        )
+        for s, c, r, w in zip(systems, correct, refusal, wrong)
+    ]
 
     x = np.arange(len(systems))
     fig, ax = plt.subplots(figsize=(8.5, 4.2))
     ax.bar(x, correct, label="Correct (%)", color="#2ca02c")
     ax.bar(x, refusal, bottom=correct, label="Valid Refusal (%)", color="#1f77b4")
-    bottom_w = [c + r for c, r in zip(correct, refusal)]
+    bottom_f = [c + r for c, r in zip(correct, refusal)]
+    ax.bar(x, false_refusal, bottom=bottom_f, label="False Refusal (%)", color="#ff7f0e")
+    bottom_w = [bf + fr for bf, fr in zip(bottom_f, false_refusal)]
     ax.bar(x, wrong, bottom=bottom_w, label="Wrong / Hallucinated (%)", color="#d62728")
 
     ax.set_xticks(x)
     ax.set_xticklabels(systems, rotation=25, ha="right", fontsize=8)
+    ax.set_ylim(0, 105)
     ax.set_ylabel("Percentage of Queries (%)")
-    ax.set_title(f"{dataset_label}: Correct / Valid Refusal / Wrong Split")
+    ax.set_title(f"{dataset_label}: Outcome Breakdown")
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(axis="y", alpha=0.25)
     _save_fig(fig, out_dir, "fig_correct_refusal_wrong")

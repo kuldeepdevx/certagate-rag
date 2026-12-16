@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
-from data.loaders import RAGSample, _deterministic_sample, load_ragtruth
+import sys
+import types
+from data.loaders import RAGSample, _deterministic_indices, _deterministic_sample, load_conflictqa, load_ragtruth
 
 
 def test_deterministic_sample_reproducible():
@@ -57,3 +59,69 @@ def test_load_ragtruth_local_join(tmp_path: Path):
     assert isinstance(samples[0], RAGSample)
     assert samples[0].sample_id == "r1"
     assert "Paris is the capital of France." in samples[0].passages[0]["text"]
+
+
+def test_load_conflictqa_list_unwrapping_and_ragtruth_list_passages(tmp_path: Path, monkeypatch):
+    assert _deterministic_indices(10, 0, 42) == []
+
+    src_file = tmp_path / "source_info.jsonl"
+    resp_file = tmp_path / "response.jsonl"
+    src_file.write_text(
+        json.dumps({
+            "source_id": "s_list",
+            "task_type": "QA",
+            "source": "msmarco",
+            "source_info": {"passages": ["Line A.", "Line B."], "question": "What lines?"},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    resp_file.write_text(
+        json.dumps({
+            "id": "r_list",
+            "source_id": "s_list",
+            "split": "test",
+            "quality": "good",
+            "response": "Line A.",
+            "labels": [],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rag_samples = load_ragtruth(split="test", max_samples=5, seed=42, data_dir=str(tmp_path))
+    assert rag_samples[0].passages[0]["text"] == "Line A.\nLine B."
+
+    fake_rows = [
+        {
+            "question": "Who leads ExampleCorp?",
+            "parametric_memory": "Alice leads ExampleCorp.",
+            "counter_memory": "Bob leads ExampleCorp.",
+            "ground_truth": ["Alice"],
+            "memory_answer": ["Alice"],
+            "counter_answer": ["Bob"],
+            "popularity": 10,
+        },
+        {
+            "question": "Who founded SampleOrg?",
+            "parametric_memory": "Carol founded SampleOrg.",
+            "counter_memory": "Carol founded SampleOrg.",
+            "ground_truth": ["Carol"],
+            "memory_answer": "Carol",
+            "counter_answer": None,
+            "popularity": 5,
+        },
+    ]
+
+    class _FakeDataset(list):
+        def select(self, indices):
+            return [self[i] for i in indices]
+
+    fake_datasets_mod = types.ModuleType("datasets")
+    fake_datasets_mod.load_dataset = lambda *args, **kwargs: _FakeDataset(fake_rows)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets_mod)
+
+    cqa = load_conflictqa(max_samples=10, seed=42)
+    assert len(cqa) == 2
+    assert cqa[0].reference_answer == "Bob"
+    assert cqa[0].metadata["counter_answer"] == "Bob"
+    assert cqa[0].metadata["memory_answer"] == "Alice"
+    assert cqa[1].reference_answer == "Carol"
+    assert cqa[1].metadata["counter_answer"] == ""

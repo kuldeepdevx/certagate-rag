@@ -172,3 +172,123 @@ def test_contextualize_splitter_and_unfiltered_web_credibility():
     web_evs = [p for p in out["evidence"] if p.get("domain")]
     assert web_evs and web_evs[0]["web_filter_skipped"] is True
     assert web_evs[0]["credibility"] == 0.50
+
+
+def test_temporal_prefix_stripping_guards_normal_words_and_short_claims():
+    assert _contextualize_claim("Who leads X?", "Nowell is the CEO") == "Nowell is the CEO"
+    assert _contextualize_claim("What changed?", "Today's update is live") == "Today's update is live"
+    assert _contextualize_claim("How do people read?", "Nowadays, readers use apps") == "Nowadays, readers use apps"
+    assert _contextualize_claim("What day is it?", "Today is Monday here") == "Today is Monday here"
+    assert _contextualize_claim("When did it start?", "In 2020, it launched") == "In 2020, it launched"
+    assert _contextualize_claim("As of 2026, who is CEO of X?", "Currently, as of 2026, Bob") == "Who is CEO of X? Bob."
+    assert _contextualize_claim("As of 2026, who is CEO of X?", "As of 2026, the CEO is Bob") == "The CEO is Bob"
+    assert _contextualize_claim("As of 2026, what does Apple sell?", "Currently, iPhone models are updated") == "iPhone models are updated"
+
+
+def test_opponent_filtering_blocks_bg0_and_preserves_single_doc_contradiction():
+    def _nli(pairs):
+        out = []
+        for premise, hyp in pairs:
+            pl = premise.lower()
+            if "unrelated background" in pl:
+                # Even high contradiction (+ moderately high entailment) on low-rerank bg_0 must not oppose or support
+                out.append({"entailment": 0.45, "contradiction": 0.90, "neutral": 0.05})
+            elif "bob leads acme" in pl:
+                out.append({"entailment": 0.93, "contradiction": 0.02, "neutral": 0.05})
+            elif "revenue was 5 million" in pl and "12 million" in hyp.lower():
+                out.append({"entailment": 0.02, "contradiction": 0.91, "neutral": 0.07})
+            else:
+                out.append({"entailment": 0.05, "contradiction": 0.05, "neutral": 0.90})
+        return out
+
+    guard = RiskAdaptiveNLIGuard(SharedNLIScorer(nli_fn=_nli), faithfulness_threshold=0.30)
+    res = guard.verify(
+        query="As of 2026, who leads Acme?",
+        answer="As of 2026, Bob leads Acme [Web: en.wikipedia.org, 2026].",
+        evidence=[
+            {"title": "Wiki", "text": "Bob leads Acme globally.", "rerank_score": 0.92, "credibility": 0.85, "source": "web_ddgs", "domain": "en.wikipedia.org"},
+            {"title": "Archive", "text": "Unrelated background placeholder entry.", "rerank_score": 3.7e-5, "credibility": 0.80},
+        ],
+        risk_level="high",
+        web_triggered=True,
+    )
+    assert res["should_abstain"] is False
+    assert res["contradicted_count"] == 0
+    assert res["disagreement_entropy"] == 0.0
+    assert res["conflicting_passages"] == []
+
+    # Single unscored passage (RAGTruth style) still catches extrinsic/numeric contradictions
+    ragtruth_res = guard.verify(
+        query="Summarize Q1.",
+        answer="Revenue was 12 million.",
+        evidence=[{"title": "Report", "text": "Revenue was 5 million."}],
+        risk_level="high",
+    )
+    assert ragtruth_res["contradicted_count"] == 1
+    assert ragtruth_res["should_abstain"] is True
+
+
+def test_joint_top2_entailment_and_repair_gating_and_strict_overwrite():
+    def _nli(pairs):
+        out = []
+        for premise, hyp in pairs:
+            pl = premise.lower()
+            if "scott derrickson" in pl and "ed wood" in pl:
+                out.append({"entailment": 0.88, "contradiction": 0.02, "neutral": 0.10})
+            elif "unrelated" in pl:
+                out.append({"entailment": 0.02, "contradiction": 0.90, "neutral": 0.08})
+            else:
+                out.append({"entailment": 0.15, "contradiction": 0.05, "neutral": 0.80})
+        return out
+
+    guard = RiskAdaptiveNLIGuard(SharedNLIScorer(nli_fn=_nli), faithfulness_threshold=0.30)
+    ev_2hop = [
+        {"title": "Scott Derrickson", "text": "Scott Derrickson is an American filmmaker.", "rerank_score": 0.85},
+        {"title": "Ed Wood", "text": "Ed Wood was an American director.", "rerank_score": 0.78},
+        {"title": "Distractor", "text": "Unrelated noise entry.", "rerank_score": 0.01},
+    ]
+    res_2hop = guard.verify(
+        query="Were Scott Derrickson and Ed Wood the same nationality?",
+        answer="Yes, Scott Derrickson and Ed Wood were American.",
+        evidence=ev_2hop,
+        risk_level="high",
+    )
+    assert res_2hop["er"] == 1.0
+    assert res_2hop["should_abstain"] is False
+    assert len(res_2hop["entailed_passages"]) == 2
+    assert res_2hop["conflicting_passages"] == []
+
+    # Low-risk unsupported-only skips repair
+    low_out = guard.guard_and_repair(
+        query="Who won?",
+        draft_answer="Alice won the prize easily.",
+        evidence=[{"title": "Bio", "text": "Unmatched context text."}],
+        generate_fn=lambda _: "Should not be called on low risk unsupported-only",
+        risk_level="low",
+    )
+    assert low_out["repair_attempted"] is False
+    assert low_out["final_answer"] == "Alice won the prize easily."
+
+    # High-risk non-improving repair keeps original draft
+    high_out = guard.guard_and_repair(
+        query="Who won?",
+        draft_answer="Alice won the prize easily.",
+        evidence=[{"title": "Bio", "text": "Unmatched context text."}],
+        generate_fn=lambda _: "I cannot determine who won.",
+        risk_level="high",
+    )
+    assert high_out["repair_attempted"] is True
+    assert high_out["verification"]["er"] == 0.0
+    assert high_out["status"] == "abstained"
+
+    # Non-abstaining low-risk contradiction: strict improvement avoids no-op overwrite
+    low_con = guard.guard_and_repair(
+        query="Q",
+        draft_answer="Unsupported claim here.",
+        evidence=[{"title": None, "text": None, "snippet": "Valid snippet body"}],
+        generate_fn=lambda _: "Still unsupported.",
+        risk_level="high",
+    )
+    assert low_con["repair_attempted"] is True
+    prompt = guard.build_repair_prompt("Q", "Draft", [{"title": None, "text": None, "snippet": "Valid snippet"}])
+    assert "Valid snippet" in prompt

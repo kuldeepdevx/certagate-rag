@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from src.verification.nli_utils import (
@@ -94,7 +95,11 @@ class DualSufficiencyGate:
                 probs = [float(p["rerank_score"]) for p in local_passages]
             else:
                 probs = [float(s) for s in self.relevance_fn(query, texts)]
-            eq = max(max(0.0, min(1.0, s)) for s in probs) if probs else 0.0
+            eq = (
+                max(0.0 if math.isnan(s) else min(1.0, max(0.0, s)) for s in probs)
+                if probs
+                else 0.0
+            )
         else:
             cov_pairs: List[Tuple[str, str]] = [(t, query) for t in texts]
             cov_scores = self.nli.predict_pairs(cov_pairs)

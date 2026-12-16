@@ -51,7 +51,7 @@ def format_evidence_block(
         doc_budget = min(max_chars_per_doc, max(0, remaining - len(header) - 4))
         if doc_budget <= 0:
             break
-        text = str(item.get("text") or "").strip()[:doc_budget]
+        text = (str(item.get("text") or "").strip() or str(item.get("snippet") or "").strip())[:doc_budget]
         entry = f"{header}: {text}"
         lines.append(entry)
         remaining -= len(entry) + 2

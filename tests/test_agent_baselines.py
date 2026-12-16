@@ -57,6 +57,7 @@ def test_crag_three_way_routing():
     c_out = crag.run("Is Paris the capital of France?")
     assert c_out["crag_action"] == "correct"
     assert c_out["web_called"] is False
+    assert c_out["web_attempted"] is False
 
     # 2. Ambiguous (0.25 <= eq < 0.55) -> combines local + web
     web_override = [{"domain": "nih.gov", "text": "800 IU daily Vitamin D updated guideline."}]
@@ -110,13 +111,29 @@ def test_baselines_no_double_sigmoid_and_react_parser():
     out = crag.run("Query?", web_items_override=[])
     assert out["crag_action"] == "incorrect"
     assert out["web_called"] is False
+    assert out["web_attempted"] is True
 
     d2r = D2RStyleBaseline(ret, nli, gen, eq_threshold=0.45, er_threshold=0.30, relevance_fn=ret._score_rerank)
     assert d2r._compute_eq("Q", [{"title": "T", "text": "X"}]) == 0.20
 
     assert _parse_react_action("Action: LOCAL_SEARCH[foo]\nThought: next\nAction: FINISH[bar]") == ("LOCAL_SEARCH", "foo")
     assert _parse_react_action("Action: FINISH[800 IU [Web: nih.gov, 2026].]") == ("FINISH", "800 IU [Web: nih.gov, 2026].")
+    assert _parse_react_action("Action: FINISH[Bob].\nExtra comment [Web: x, 2026].") == ("FINISH", "Bob")
 
     react = ReActRAGBaseline(ret, LLMGenerator(generate_fn=lambda _: "Action: WEB_SEARCH[x]"), max_steps=1)
     r_out = react.run("Q?", web_items_override=[])
     assert r_out["web_called"] is False
+    assert r_out["web_attempted"] is True
+
+    # Snippet-only web_items_override normalization
+    seen_prompts = []
+    crag_snip = CRAGLikeBaseline(
+        ret,
+        nli,
+        LLMGenerator(generate_fn=lambda p: seen_prompts.append(p) or "Snippet answer"),
+        upper_threshold=0.45,
+        lower_threshold=0.25,
+        relevance_fn=ret._score_rerank,
+    )
+    crag_snip.run("Query?", web_items_override=[{"domain": "nih.gov", "snippet": "800 IU snippet body"}])
+    assert "800 IU snippet body" in seen_prompts[0]

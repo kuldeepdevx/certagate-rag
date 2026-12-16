@@ -34,6 +34,19 @@ def _parse_react_action(text: str) -> Tuple[str, str]:
                 first_line = first_line[: first_line.rfind("]")].strip()
             return action, first_line
 
+        depth = 1
+        end_idx: Optional[int] = None
+        for idx, ch in enumerate(tail):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+        if end_idx is not None:
+            return "FINISH", tail[:end_idx].strip()
+
         stop_m = _STOP_AFTER_FINISH_RE.search(tail)
         span = (tail[: stop_m.start()] if stop_m else tail).strip()
         if span.count("]") > span.count("["):
@@ -84,6 +97,7 @@ class ReActRAGBaseline:
         seen_keys: set[str] = set()
         scratchpad: List[str] = [f"Question: {query}"]
         web_called = False
+        web_attempted = False
         final_answer = ""
         steps_taken = 0
 
@@ -123,8 +137,14 @@ class ReActRAGBaseline:
                 obs = format_evidence_block(found, max_chars_per_doc=800, max_total_chars=3000)
                 scratchpad.append(f"Observation (LOCAL_SEARCH):\n{obs}")
             elif action == "WEB_SEARCH":
+                web_attempted = True
                 if web_items_override is not None:
-                    found = list(web_items_override)[:k]
+                    found = []
+                    for w in list(web_items_override)[:k]:
+                        item = dict(w)
+                        body = str(item.get("text") or "").strip() or str(item.get("snippet") or "").strip()
+                        item["text"] = body
+                        found.append(item)
                     if len(web_items_override) > 0:
                         web_called = True
                 elif self.web_search is not None:
@@ -163,6 +183,7 @@ class ReActRAGBaseline:
             "answer": final_answer,
             "evidence": recent_evidence,
             "web_called": web_called,
+            "web_attempted": web_attempted,
             "repair_attempted": False,
             "steps_taken": steps_taken,
             "metrics": {

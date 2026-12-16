@@ -43,7 +43,7 @@ class D2RStyleBaseline:
             return 0.0
         texts = [passage_text(p) for p in passages]
         if self.relevance_fn is not None:
-            if all("rerank_score" in p for p in passages):
+            if all(p.get("rerank_score") is not None for p in passages):
                 probs = [float(p["rerank_score"]) for p in passages]
             else:
                 probs = [float(s) for s in self.relevance_fn(query, texts)]
@@ -163,6 +163,7 @@ class D2RStyleBaseline:
             "answer": answer,
             "evidence": evidence,
             "web_called": False,
+            "web_attempted": False,
             "repair_attempted": repair_attempted,
             "diagnosis": diagnosis,
             "eq": float(eq),

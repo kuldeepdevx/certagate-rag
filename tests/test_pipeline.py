@@ -163,5 +163,28 @@ def test_pipeline_ablation_toggles_disable_components():
     assert out["retrieval"]["alpha"] == 0.5
     assert out["gate"]["trigger_web"] is False
     assert out["web_stats"]["web_called"] is False
+    assert out["web_stats"]["web_attempted"] is False
     assert out["verification"]["mode"] == "disabled"
     assert out["status"] == "answered"
+
+
+def test_pipeline_empty_web_override_and_empty_corpus_skips_wasted_calls():
+    rag = _build_test_pipeline()
+    rag.index([{"doc_id": "d_old", "title": "Archive", "timestamp": "2020-01-01", "text": "Old Vitamin D archive 400 IU."}])
+
+    out_empty_ov = rag.run(
+        "What is the latest 2026 Vitamin D dose?",
+        risk_level="low",
+        web_items_override=[],
+    )
+    assert out_empty_ov["gate"]["trigger_web"] is True
+    assert out_empty_ov["web_stats"]["web_attempted"] is True
+    assert out_empty_ov["web_stats"]["web_called"] is False
+
+    # Empty corpus with enable_verification=True abstains without burning generator tokens
+    rag_empty = _build_test_pipeline()
+    rag_empty.index([])
+    out_zero = rag_empty.run("Unknown query?", risk_level="high", web_items_override=[])
+    assert out_zero["status"] == "abstained"
+    assert out_zero["verification"]["abstain_reason"] == "insufficient_evidence"
+    assert out_zero["metrics"]["total_tokens"] == 0

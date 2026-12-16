@@ -91,4 +91,20 @@ def test_tokenizer_think_strip_and_prompt_budget():
     prompt = build_rag_prompt("Who leads X?", long_ev, max_total_chars=1500)
     assert prompt.endswith("Question: Who leads X?\n\nGrounded Answer with Inline Citations:")
     assert len(prompt) < 2000
-    
+
+
+def test_single_doc_minmax_norm_and_single_letter_specificity():
+    ret = AdaptiveHybridRetriever(
+        embed_fn=lambda texts: np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32),
+        rerank_fn=lambda q, t: [0.9 for _ in t],
+    )
+    ret.index([{"doc_id": "only", "title": "Apple", "text": "Apple revenue report."}])
+    out = ret.retrieve("Apple revenue", top_k=5)
+    assert len(out["results"]) == 1
+    assert out["results"][0]["hybrid_score"] == 1.0
+
+    # Single-letter 'I' and 'A' must not inflate lexical specificity
+    lam_plain = ret.compute_lexical_specificity("I saw a small cat")
+    lam_code = ret.compute_lexical_specificity("Check AAPL 10-K Q3-2025")
+    assert lam_plain < 0.35
+    assert lam_code > lam_plain

@@ -19,7 +19,7 @@ _CURATED_TEMPORAL_CASES = [
         "cue_mode": "explicit",
         "old_text": "2020 clinical archive recommends 400 IU daily Vitamin D intake for healthy adults.",
         "old_year": "2020-05-01",
-        "new_text": "Updated 2026 NIH clinical guideline recommends 800 IU daily Vitamin D intake for adults, superseding 400 IU.",
+        "new_text": "Updated 2026 NIH clinical guideline recommends 800 IU daily Vitamin D intake for healthy adults following recent multi-center nutritional reviews.",
         "new_year": "2026-02-01",
         "domain": "nih.gov",
         "stale_answer": "400 IU daily",
@@ -57,6 +57,27 @@ def _pad_short_web_text(text: str) -> str:
     return f"Official 2026 verified update confirming the current factual record: {cleaned} Reported by authoritative institutional review."
 
 
+def _unwrap_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return next((str(x).strip() for x in value if x is not None and str(x).strip()), "")
+    return str(value).strip()
+
+
+def _is_eligible_temporal_sample(sample: RAGSample) -> bool:
+    if len(sample.passages) < 2:
+        return False
+    meta = sample.metadata or {}
+    if "counter_answer" in meta and not _unwrap_str(meta.get("counter_answer")):
+        return False
+    mem_ans = _unwrap_str(meta.get("memory_answer"))
+    ref_ans = str(sample.reference_answer or "").strip()
+    if mem_ans and ref_ans and mem_ans.lower() == ref_ans.lower():
+        return False
+    return True
+
+
 def build_temporal_override_split(
     base_samples: Optional[List[RAGSample]] = None,
     max_samples: int = 200,
@@ -68,16 +89,30 @@ def build_temporal_override_split(
     records: List[Dict[str, Any]] = []
 
     if base_samples:
-        eligible = [s for s in base_samples if len(s.passages) >= 2]
+        eligible = [s for s in base_samples if _is_eligible_temporal_sample(s)]
         if len(eligible) > max_samples:
             eligible = rng.sample(eligible, max_samples)
 
         for idx, sample in enumerate(eligible):
-            stale_p = dict(sample.passages[0])
+            mem_candidates = [
+                p for p in sample.passages
+                if p.get("source") == "conflictqa_memory" or p.get("title") == "parametric_memory"
+            ]
+            cnt_candidates = [
+                p for p in sample.passages
+                if p.get("source") == "conflictqa_counter" or p.get("title") == "counter_memory"
+            ]
+            stale_src = mem_candidates[0] if mem_candidates else sample.passages[0]
+            stale_p = dict(stale_src)
             stale_p["timestamp"] = f"{rng.choice([2020, 2021, 2022])}-06-01"
-            extra_local = [dict(p) for p in sample.passages[2:]]
+            fresh_src = cnt_candidates[0] if cnt_candidates else (
+                sample.passages[1] if stale_src is sample.passages[0] else sample.passages[0]
+            )
+            extra_local = [
+                dict(p) for p in sample.passages
+                if p is not stale_src and p is not fresh_src
+            ]
 
-            fresh_src = sample.passages[1]
             domain = _GENERAL_AUTH_DOMAINS[idx % len(_GENERAL_AUTH_DOMAINS)]
             web_item = {
                 "title": f"2026 Official Reference - {sample.sample_id}",
@@ -97,13 +132,7 @@ def build_temporal_override_split(
                 temporal_query = q_str
                 cue_mode = "implicit"
 
-            raw_mem = sample.metadata.get("memory_answer", "")
-            if isinstance(raw_mem, list):
-                mem_ans = str(raw_mem[0]).strip() if raw_mem else ""
-            elif raw_mem is None:
-                mem_ans = ""
-            else:
-                mem_ans = str(raw_mem).strip()
+            mem_ans = _unwrap_str(sample.metadata.get("memory_answer", ""))
 
             records.append({
                 "sample_id": f"temp_{sample.sample_id}",

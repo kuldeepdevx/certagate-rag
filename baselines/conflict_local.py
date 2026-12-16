@@ -9,7 +9,7 @@ from src.generation.llm_generator import (
     format_evidence_block,
 )
 from src.retrieval.adaptive_hybrid import AdaptiveHybridRetriever
-from src.verification.nli_utils import SharedNLIScorer
+from src.verification.nli_utils import SharedNLIScorer, passage_text
 
 
 class ConflictLocalBaseline:
@@ -42,7 +42,7 @@ class ConflictLocalBaseline:
         if len(top_p) < 2:
             return 0.0, None
 
-        texts = [f"{p.get('title', '')} {p.get('text', '')}".strip() for p in top_p]
+        texts = [passage_text(p) for p in top_p]
         pairs: List[Tuple[str, str]] = []
         indices: List[Tuple[int, int]] = []
         for i in range(len(texts)):
@@ -119,6 +119,7 @@ class ConflictLocalBaseline:
             "answer": gen["text"],
             "evidence": evidence,
             "web_called": False,
+            "web_attempted": False,
             "repair_attempted": False,
             "conflict_detected": conflict_detected,
             "c_loc": float(c_loc),

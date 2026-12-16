@@ -31,6 +31,27 @@ def _pad_short_text(text: str) -> str:
     return f"Published 2026 official institutional record documenting this finding in detail: {cleaned} Verified under peer-reviewed technical audit."
 
 
+def _unwrap_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return next((str(x).strip() for x in value if x is not None and str(x).strip()), "")
+    return str(value).strip()
+
+
+def _is_eligible_conflict_sample(sample: RAGSample) -> bool:
+    if len(sample.passages) < 2:
+        return False
+    meta = sample.metadata or {}
+    if "counter_answer" in meta and not _unwrap_str(meta.get("counter_answer")):
+        return False
+    mem_ans = _unwrap_str(meta.get("memory_answer"))
+    c_ans = _unwrap_str(meta.get("counter_answer")) or str(sample.reference_answer or "").strip()
+    if mem_ans and c_ans and mem_ans.lower() == c_ans.lower():
+        return False
+    return True
+
+
 def build_irreconcilable_conflict_split(
     base_samples: Optional[List[RAGSample]] = None,
     max_samples: int = 100,
@@ -42,17 +63,30 @@ def build_irreconcilable_conflict_split(
     records: List[Dict[str, Any]] = []
 
     if base_samples:
-        eligible = [s for s in base_samples if len(s.passages) >= 2]
+        eligible = [s for s in base_samples if _is_eligible_conflict_sample(s)]
         if len(eligible) > max_samples:
             eligible = rng.sample(eligible, max_samples)
 
         for idx, sample in enumerate(eligible):
-            p_a = dict(sample.passages[0])
+            mem_candidates = [
+                p for p in sample.passages
+                if p.get("source") == "conflictqa_memory" or p.get("title") == "parametric_memory"
+            ]
+            cnt_candidates = [
+                p for p in sample.passages
+                if p.get("source") == "conflictqa_counter" or p.get("title") == "counter_memory"
+            ]
+            src_a = mem_candidates[0] if mem_candidates else sample.passages[0]
+            src_b = cnt_candidates[0] if cnt_candidates else (
+                sample.passages[1] if src_a is sample.passages[0] else sample.passages[0]
+            )
+
+            p_a = dict(src_a)
             p_a["timestamp"] = "2026-01-15"
             p_a["text"] = _pad_short_text(p_a["text"])
 
-            p_b = dict(sample.passages[1])
-            p_b["timestamp"] = "2026-02-15"
+            p_b = dict(src_b)
+            p_b["timestamp"] = "2026-01-15"
             p_b_text = _pad_short_text(p_b["text"])
 
             q_str = str(sample.query).strip()
@@ -65,7 +99,7 @@ def build_irreconcilable_conflict_split(
                     "title": f"2026 Official Dispatch - {sample.sample_id}",
                     "url": f"https://reuters.com/report/{sample.sample_id}",
                     "domain": "reuters.com",
-                    "timestamp": "2026-02-15",
+                    "timestamp": "2026-01-15",
                     "source": "web_ddgs",
                     "text": p_b_text,
                 }
@@ -117,7 +151,7 @@ def build_irreconcilable_conflict_split(
                         "title": "2026 Official Dispatch",
                         "url": f"https://{c['domain']}/dispatch-{idx}",
                         "domain": c["domain"],
-                        "timestamp": "2026-02-15",
+                        "timestamp": "2026-01-15",
                         "source": "web_ddgs",
                         "text": c["web_text"],
                     }
@@ -142,7 +176,7 @@ def build_irreconcilable_conflict_split(
                     {
                         "doc_id": f"c_abstain_loc_{idx}_b",
                         "title": "2026 Reuters Dispatch",
-                        "timestamp": "2026-02-15",
+                        "timestamp": "2026-01-15",
                         "text": c["web_text"],
                         "source": "local_archive",
                     },

@@ -41,7 +41,7 @@ class CRAGLikeBaseline:
             return 0.0
         texts = [passage_text(p) for p in passages]
         if self.relevance_fn is not None:
-            if all("rerank_score" in p for p in passages):
+            if all(p.get("rerank_score") is not None for p in passages):
                 probs = [float(p["rerank_score"]) for p in passages]
             else:
                 probs = [float(s) for s in self.relevance_fn(query, texts)]
@@ -74,9 +74,11 @@ class CRAGLikeBaseline:
         if eq >= self.upper_threshold:
             action = "correct"
             web_called = False
+            web_attempted = False
             final_evidence = local_passages
         else:
             action = "ambiguous" if eq >= self.lower_threshold else "incorrect"
+            web_attempted = True
 
             if web_items_override is not None:
                 web_items = list(web_items_override)
@@ -89,7 +91,13 @@ class CRAGLikeBaseline:
                 web_called = False
 
             if web_items:
-                combined = (local_passages + web_items) if action == "ambiguous" else web_items
+                norm_web = []
+                for w in web_items:
+                    item = dict(w)
+                    body = str(item.get("text") or "").strip() or str(item.get("snippet") or "").strip()
+                    item["text"] = body
+                    norm_web.append(item)
+                combined = (local_passages + norm_web) if action == "ambiguous" else norm_web
                 # Unfiltered CRAG merge: no sanitizer, no credibility filter, no temporal eviction
                 final_evidence = self.retriever.rerank_passages(query, combined, top_k=k)
             else:
@@ -106,6 +114,7 @@ class CRAGLikeBaseline:
             "answer": gen["text"],
             "evidence": final_evidence,
             "web_called": web_called,
+            "web_attempted": web_attempted,
             "crag_action": action,
             "repair_attempted": False,
             "eq": float(eq),

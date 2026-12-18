@@ -102,14 +102,16 @@ def _sentence_windows(
             for i in range(len(sentences) - w + 1)
         ]
 
-    if include_lead_pronouns and len(sentences) >= 3:
-        seen = set(windows)
-        for i in range(2, len(sentences)):
-            if _PRONOUN_LEAD_RE.match(sentences[i]):
-                anchored = f"{sentences[0]}. {sentences[i]}"
-                if anchored not in seen:
-                    seen.add(anchored)
-                    windows.append(anchored)
+    if include_lead_pronouns:
+        start_idx = 1 if window_size <= 1 else 2
+        if len(sentences) > start_idx:
+            seen = set(windows)
+            for i in range(start_idx, len(sentences)):
+                if _PRONOUN_LEAD_RE.match(sentences[i]):
+                    anchored = f"{sentences[0]}. {sentences[i]}"
+                    if anchored not in seen:
+                        seen.add(anchored)
+                        windows.append(anchored)
     return windows
 
 
@@ -127,6 +129,7 @@ def collect_overlapping_sentence_pairs(
     window_size: int = 1,
     include_lead_pronouns: bool = False,
     min_shared_tokens: int = 1,
+    max_pairs: Optional[int] = None,
 ) -> List[Tuple[str, str]]:
     """Return sentence/window pairs (sa, sb) sharing >= min_shared_tokens content tokens (or both sharing with query)."""
     sents_a = split_passage_sentences(text_a, max_sentences=max_sentences)
@@ -148,20 +151,33 @@ def collect_overlapping_sentence_pairs(
     toks_a = [_non_boilerplate_tokens(u) for u in units_a]
     toks_b = [_non_boilerplate_tokens(u) for u in units_b]
 
-    pairs: List[Tuple[str, str]] = []
+    scored_pairs: List[Tuple[Tuple[int, int, int], Tuple[str, str]]] = []
     seen: set[Tuple[str, str]] = set()
     for ua, ta in zip(units_a, toks_a):
         for ub, tb in zip(units_b, toks_b):
-            shared = len(ta & tb) >= min_shared_tokens
+            ab = ta & tb
+            shared = len(ab) >= min_shared_tokens
             if not shared and q_toks:
                 shared = (len(ta & q_toks) >= min_shared_tokens) and (len(tb & q_toks) >= min_shared_tokens)
             if shared and (ua, ub) not in seen:
                 seen.add((ua, ub))
-                pairs.append((ua, ub))
+                score = (
+                    len(ab & q_toks) if q_toks else 0,
+                    len(ab),
+                    (len(ta & q_toks) + len(tb & q_toks)) if q_toks else 0,
+                )
+                scored_pairs.append((score, (ua, ub)))
 
-    if not pairs and len(units_a) == 1 and len(units_b) == 1:
-        pairs.append((units_a[0], units_b[0]))
-    return pairs
+    if not scored_pairs and len(units_a) == 1 and len(units_b) == 1:
+        return [(units_a[0], units_b[0])]
+
+    if max_pairs is not None:
+        if max_pairs <= 0:
+            return []
+        scored_pairs.sort(key=lambda item: item[0], reverse=True)
+        return [pair for _, pair in scored_pairs[:max_pairs]]
+
+    return [pair for _, pair in scored_pairs]
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:

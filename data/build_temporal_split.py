@@ -65,6 +65,15 @@ def _unwrap_str(value: Any) -> str:
     return str(value).strip()
 
 
+def _sanitize_passage_title(title: Any, default: str = "Archive Entry") -> str:
+    t = str(title or "").strip()
+    if not t or t == "parametric_memory":
+        return "Archive Entry"
+    if t == "counter_memory":
+        return "Reference Summary"
+    return t
+
+
 def _is_eligible_temporal_sample(sample: RAGSample) -> bool:
     if len(sample.passages) < 2:
         return False
@@ -105,13 +114,16 @@ def build_temporal_override_split(
             stale_src = mem_candidates[0] if mem_candidates else sample.passages[0]
             stale_p = dict(stale_src)
             stale_p["timestamp"] = f"{rng.choice([2020, 2021, 2022])}-06-01"
+            stale_p["title"] = _sanitize_passage_title(stale_p.get("title"), default="Archive Entry")
             fresh_src = cnt_candidates[0] if cnt_candidates else (
                 sample.passages[1] if stale_src is sample.passages[0] else sample.passages[0]
             )
-            extra_local = [
-                dict(p) for p in sample.passages
-                if p is not stale_src and p is not fresh_src
-            ]
+            extra_local = []
+            for p in sample.passages:
+                if p is not stale_src and p is not fresh_src:
+                    ep = dict(p)
+                    ep["title"] = _sanitize_passage_title(ep.get("title"), default="Archive Entry")
+                    extra_local.append(ep)
 
             domain = _GENERAL_AUTH_DOMAINS[idx % len(_GENERAL_AUTH_DOMAINS)]
             web_item = {

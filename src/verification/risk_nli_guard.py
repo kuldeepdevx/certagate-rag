@@ -18,6 +18,30 @@ _TEMPORAL_PREFIX_RE = re.compile(
     r"^(?:as\s+of\s+(?:19|20)\d{2}(?:\s*[:,]?\s+|\s+)|(?:currently|recently)\b(?:\s*,\s*|\s+)|(?:today|now)\s*,\s*)",
     re.IGNORECASE,
 )
+_BARE_TRIVIAL_SPANS = frozenset({"yes", "no", "true", "false", "none", "unknown"})
+_SPAN_NEGATION_CUES = frozenset({
+    "not", "never", "no", "neither", "nor", "without", "unlike",
+    "false", "untrue", "denied", "refuted", "disputed", "incorrect",
+})
+
+
+def _normalize_span_text(text: str) -> str:
+    return " ".join(str(text or "").lower().split()).strip(".,;:!?\"'()")
+
+
+def _has_unnegated_span(passage: str, norm_span: str) -> bool:
+    """Return True if norm_span matches passage on token boundaries without a leading negation cue."""
+    if not passage or not norm_span:
+        return False
+    norm_ev = " ".join(passage.lower().split())
+    pattern = rf"(?<!\w){re.escape(norm_span)}(?!\w)"
+    for match in re.finditer(pattern, norm_ev):
+        prefix = norm_ev[max(0, match.start() - 56) : match.start()]
+        clause_tail = re.split(r"[.!?;]", prefix)[-1]
+        prev_words = re.findall(r"[a-z0-9]+", clause_tail)[-4:]
+        if not any(w in _SPAN_NEGATION_CUES for w in prev_words):
+            return True
+    return False
 
 
 def _strip_temporal_prefix(text: str) -> str:
@@ -268,6 +292,7 @@ class RiskAdaptiveNLIGuard:
         q_toks = content_tokens(q_clean) if q_clean else set()
         ev_toks = [content_tokens(txt) for txt in ev_texts]
         single_unscored_ev = len(evidence) == 1 and evidence[0].get("rerank_score") is None
+        is_single_sentence_answer = len(sentences) == 1 and len(checked_sentences) == 1
 
         for s_idx, sent in enumerate(checked_sentences):
             s_clean = _strip_temporal_prefix(sent) or sent
@@ -295,6 +320,31 @@ class RiskAdaptiveNLIGuard:
                 if can_oppose[e_idx] and sc["contradiction"] > best_con:
                     best_con = sc["contradiction"]
                     best_con_ev = e_idx
+
+            norm_span = _normalize_span_text(s_clean)
+            span_words = s_clean.split()
+            span_eligible = (
+                is_single_sentence_answer
+                and 1 <= len(span_words) <= 4
+                and bool(content_tokens(s_clean))
+                and s_clean.lower().strip(".!?") not in _BARE_TRIVIAL_SPANS
+                and bool(norm_span)
+            )
+            if span_eligible:
+                span_floor = max(0.85, self.faithfulness_threshold)
+                con_cap = min(0.35, self.contradict_threshold)
+                for e_idx in range(len(evidence)):
+                    if (
+                        rr_ok[e_idx]
+                        and per_ev_con[e_idx] < con_cap
+                        and (not q_toks or bool(ev_toks[e_idx] & q_toks))
+                        and _has_unnegated_span(ev_texts[e_idx], norm_span)
+                    ):
+                        if span_floor > per_ev_ent[e_idx]:
+                            per_ev_ent[e_idx] = span_floor
+                        if per_ev_ent[e_idx] > best_ent:
+                            best_ent = per_ev_ent[e_idx]
+                            best_ent_ev = e_idx
 
             single_best_ent = best_ent
             joint_ent = joint_ent_scores.get(s_idx, 0.0)
@@ -473,10 +523,11 @@ class RiskAdaptiveNLIGuard:
         evidence_block = "\n".join(ev_lines) if ev_lines else "No verified passages available."
 
         return (
-            "Rewrite the answer to the question using ONLY the verified evidence below. "
-            "Remove any unsupported or contradicted claims. Cite each fact inline using its exact tag.\n\n"
+            "Revise or confirm the answer to the question using ONLY the verified evidence below. "
+            "Keep the revised answer concise: output only the exact short answer (name, date, yes/no, or 1 brief sentence) "
+            "supported by the verified evidence, with inline citations. Remove any unsupported or contradicted claims.\n\n"
             f"Question: {query}\n\n"
-            f"Draft Answer (contains unverified claims):\n{draft_answer}\n\n"
+            f"Draft Answer:\n{draft_answer}\n\n"
             f"Verified Evidence:\n{evidence_block}\n\n"
             "Revised Grounded Answer:"
         )
@@ -564,7 +615,11 @@ class RiskAdaptiveNLIGuard:
             and evidence
         ):
             repair_attempted = True
-            repair_evidence = first_check["entailed_passages"] or evidence
+            rr_filtered_evidence = [
+                p for p in evidence
+                if p.get("rerank_score") is None or float(p["rerank_score"]) >= 0.25
+            ]
+            repair_evidence = first_check["entailed_passages"] or rr_filtered_evidence or evidence
             prompt = self.build_repair_prompt(
                 query=query,
                 draft_answer=draft_answer,

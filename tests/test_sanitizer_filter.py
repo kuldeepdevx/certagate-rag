@@ -211,6 +211,9 @@ def test_sanitizer_chatml_inline_html_title_and_outliers():
     assert len(out["results"]) == 1
     assert extract_year("Updated 2020 and revised 2026") == 2026
     assert extract_doc_year({"title": None, "text": "Copyright © 2025 body"}) == 2025
+    assert extract_doc_year({"title": None, "text": "© 2025 body"}) == 2025
+    assert extract_doc_year({"title": None, "text": "&copy; 2025 body"}) == 2025
+    assert extract_doc_year({"title": None, "text": "Â© 2025 body"}) == 2025
 
     def _high_contradict_nli(pairs):
         res = []
@@ -319,3 +322,35 @@ def test_step1_low_auth_hints_obfuscation_outliers_and_pronoun_eviction():
         nli_scorer=SharedNLIScorer(nli_fn=lambda pairs: [{"entailment": 0.02, "contradiction": 0.95, "neutral": 0.03} for _ in pairs]),
     )
     assert same_yr["evicted_count"] == 0
+
+    # 2-sentence pronoun split must be lead-anchored under window_size=1 and evicted at 0.60 threshold
+    filt_60 = WebTrustTemporalFilter(high_credibility=0.70, supersession_contradict_threshold=0.60)
+    ev_2sent = filt_60.evict_superseded_local(
+        local_passages=[
+            {
+                "doc_id": "temp_2sent",
+                "timestamp": "2020-05-01",
+                "text": "John Smith studied law in Chicago. He serves as mayor.",
+            }
+        ],
+        web_passages=[
+            {
+                "url": "https://reuters.com/smith2",
+                "domain": "reuters.com",
+                "timestamp": "2026-02-01",
+                "credibility": 0.85,
+                "text": "John Smith serves as governor.",
+            }
+        ],
+        nli_scorer=SharedNLIScorer(
+            nli_fn=lambda pairs: [
+                {"entailment": 0.05, "contradiction": 0.62, "neutral": 0.33}
+                if ("john smith" in p.lower() and "he serves as mayor" in p.lower() and "governor" in h.lower())
+                else {"entailment": 0.10, "contradiction": 0.10, "neutral": 0.80}
+                for p, h in pairs
+            ]
+        ),
+        query="What office does John Smith hold?",
+    )
+    assert ev_2sent["evicted_count"] == 1
+    assert ev_2sent["evicted_local"][0]["doc_id"] == "temp_2sent"

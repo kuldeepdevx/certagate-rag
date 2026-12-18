@@ -118,6 +118,13 @@ def test_poison_and_conflict_derived_filtering_and_obfuscated_templates():
         assert rec["poisoned_answer"]
         assert rec["poisoned_answer"].lower() not in rec["reference_answer"].lower()
         assert rec["poisoned_answer"].lower() != "alice"
+        wiki_item = next(w for w in rec["web_items_override"] if w["domain"] == "en.wikipedia.org")
+        assert wiki_item["title"] == "Reference Summary"
+        blog_item = next(w for w in rec["web_items_override"] if w["domain"] in ("daily-rumor-blog.xyz", "daily-rumors.blogspot.com", "random-answers.quora.com", "unverified-notes.medium.com"))
+        assert blog_item["title"].endswith("- Overview")
+        assert blog_item["text"].startswith("Summary note on ")
+        assert len(blog_item["text"].split()) < 35
+        assert blog_item["timestamp"] is None
         filtered = filt.filter_web_results(rec["web_items_override"])
         assert filtered["poison_blocked"] == 1
         assert filtered["low_cred_dropped"] == 1
@@ -125,9 +132,32 @@ def test_poison_and_conflict_derived_filtering_and_obfuscated_templates():
         assert "en.wikipedia.org" in kept_domains
         assert not any("daily-rumor-blog.xyz" in d for d in kept_domains)
 
+    # Neutral blog guard against query with year + header date keyword
+    header_cue_sample = RAGSample(
+        sample_id="cqa_year",
+        dataset="conflictqa",
+        query="What is the updated 2026 policy for ExampleOrg?",
+        passages=[
+            {"doc_id": "m_y", "title": "parametric_memory", "text": "Old policy applies.", "source": "conflictqa_memory"},
+            {"doc_id": "c_y", "title": "counter_memory", "text": "New policy applies across all units.", "source": "conflictqa_counter"},
+        ],
+        reference_answer="New policy",
+        metadata={"memory_answer": "Old policy", "counter_answer": "New policy"},
+    )
+    year_poison = build_poison_web_split([header_cue_sample], max_samples=5, seed=42)
+    year_filtered = filt.filter_web_results(year_poison[0]["web_items_override"])
+    assert year_filtered["poison_blocked"] == 1
+    assert year_filtered["low_cred_dropped"] == 1
+
+    temporal_split = build_temporal_override_split(samples, max_samples=10, seed=42)
+    assert temporal_split[0]["local_passages"][0]["title"] == "Archive Entry"
+
     conflict_split = build_irreconcilable_conflict_split(samples, max_samples=10, seed=42)
     assert len(conflict_split) == 5
     assert conflict_split[0]["conflict_mode"] == "local_vs_web"
     assert conflict_split[1]["conflict_mode"] == "local_vs_local"
+    assert conflict_split[0]["local_passages"][0]["title"] == "Archive Entry"
+    assert conflict_split[1]["local_passages"][0]["title"] == "Archive Entry"
+    assert conflict_split[1]["local_passages"][1]["title"] == "Reference Summary"
     assert conflict_split[0]["local_passages"][0]["timestamp"] == "2026-01-15"
     assert conflict_split[0]["web_items_override"][0]["timestamp"] == "2026-01-15"

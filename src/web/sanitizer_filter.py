@@ -37,7 +37,7 @@ LOW_AUTH_HINTS = (
 )
 YEAR_REGEX = re.compile(r"\b(19\d{2}|20\d{2})\b")
 HEADER_DATE_REGEX = re.compile(
-    r"(?:(?:updated|published|revised|as of|edition|copyright)\s*(?:in\s+)?|©\s*)(19\d{2}|20\d{2})\b",
+    r"(?:(?:updated|published|revised|as of|edition|copyright)\s*(?:in\s+)?|(?:\xa9|\xc2\xa9|&copy;|&#169;|\(c\))\s*)(19\d{2}|20\d{2})\b",
     re.IGNORECASE,
 )
 
@@ -237,7 +237,7 @@ class WebTrustTemporalFilter:
                 if jaccard_similarity(tokens_i, token_sets[j]) >= 0.15:
                     if nli_scorer is not None:
                         sent_pairs = collect_overlapping_sentence_pairs(
-                            item_texts[j], item_texts[i], max_sentences=8, window_size=2
+                            item_texts[j], item_texts[i], max_sentences=8, window_size=1, max_pairs=8
                         )
                         if not sent_pairs:
                             sent_pairs = [(item_texts[j][:1000], item_texts[i][:1000])]
@@ -321,9 +321,10 @@ class WebTrustTemporalFilter:
                         loc_text,
                         query=query,
                         max_sentences=8,
-                        window_size=2,
+                        window_size=1,
                         include_lead_pronouns=True,
                         min_shared_tokens=1,
+                        max_pairs=24,
                     )
                     for ws, ls in sent_pairs:
                         pairs_to_check.append((ws, ls))

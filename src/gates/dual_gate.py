@@ -87,19 +87,25 @@ class DualSufficiencyGate:
                 "tau_stale": tau_stale,
                 "reasons": reasons,
                 "conflict_pair": None,
+                "scored_passages": [],
             }
 
         texts = [self._passage_text(p) for p in local_passages]
+        scored_passages = [dict(p) for p in local_passages]
         if self.relevance_fn is not None:
-            if all("rerank_score" in p for p in local_passages):
+            if all(p.get("rerank_score") is not None for p in local_passages):
                 probs = [float(p["rerank_score"]) for p in local_passages]
             else:
                 probs = [float(s) for s in self.relevance_fn(query, texts)]
-            eq = (
-                max(0.0 if math.isnan(s) else min(1.0, max(0.0, s)) for s in probs)
-                if probs
-                else 0.0
-            )
+            clamped_probs = [
+                0.0 if math.isnan(s) else min(1.0, max(0.0, s))
+                for s in probs
+            ]
+            if len(clamped_probs) == len(scored_passages):
+                for item, sc in zip(scored_passages, clamped_probs):
+                    if item.get("rerank_score") is None:
+                        item["rerank_score"] = float(sc)
+            eq = max(clamped_probs) if clamped_probs else 0.0
         else:
             cov_pairs: List[Tuple[str, str]] = [(t, query) for t in texts]
             cov_scores = self.nli.predict_pairs(cov_pairs)
@@ -146,4 +152,5 @@ class DualSufficiencyGate:
             "tau_stale": bool(tau_stale),
             "reasons": reasons,
             "conflict_pair": best_conflict_pair if c_loc > self.local_conflict_threshold else None,
+            "scored_passages": scored_passages,
         }

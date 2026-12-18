@@ -147,6 +147,9 @@ class CertaGateRAG:
         # Function 1: Dual Sufficiency, Local-Conflict & Temporal Staleness Gate
         if enable_gate:
             gate_out = self.dual_gate.evaluate(query, local_passages)
+            scored_local = gate_out.get("scored_passages")
+            if scored_local is not None:
+                local_passages = scored_local
         else:
             gate_out = {
                 "trigger_web": bool(self.gate_disabled_trigger_web),

@@ -188,3 +188,41 @@ def test_pipeline_empty_web_override_and_empty_corpus_skips_wasted_calls():
     assert out_zero["status"] == "abstained"
     assert out_zero["verification"]["abstain_reason"] == "insufficient_evidence"
     assert out_zero["metrics"]["total_tokens"] == 0
+
+
+def test_pipeline_propagates_scored_passages_when_stage0_skips_rerank():
+    ret = AdaptiveHybridRetriever(
+        rerank_margin_threshold=0.01,
+        embed_fn=lambda texts: np.asarray(
+            [[1.0, 0.0] if "france" in t.lower() else [0.0, 1.0] for t in texts],
+            dtype=np.float32,
+        ),
+        rerank_fn=lambda q, texts: [0.95 if "paris" in t.lower() else 0.05 for t in texts],
+    )
+    nli = SharedNLIScorer(
+        nli_fn=lambda pairs: [
+            {"entailment": 0.94, "contradiction": 0.02, "neutral": 0.04}
+            if "paris" in p.lower()
+            else {"entailment": 0.02, "contradiction": 0.92, "neutral": 0.06}
+            for p, _ in pairs
+        ]
+    )
+    gate = DualSufficiencyGate(nli_scorer=nli, coverage_threshold=0.45, relevance_fn=ret._score_rerank)
+    rag = CertaGateRAG(
+        retriever=ret,
+        nli_scorer=nli,
+        dual_gate=gate,
+        web_search=None,
+        web_filter=WebTrustTemporalFilter(),
+        generator=LLMGenerator(generate_fn=lambda _: "Paris is the capital of France."),
+        nli_guard=RiskAdaptiveNLIGuard(nli_scorer=nli, faithfulness_threshold=0.30),
+    )
+    rag.index([
+        {"doc_id": "d1", "title": "France", "timestamp": "2024-01-01", "text": "Paris is the capital of France and its largest city."},
+        {"doc_id": "d2", "title": "Capital", "timestamp": "2024-01-01", "text": "Capital letters are used in typography."},
+    ])
+    out = rag.run("What is the capital of France?", risk_level="high")
+    assert out["retrieval"]["reranker_used"] is False
+    assert out["evidence"][0]["rerank_score"] == 0.95
+    assert out["evidence"][1]["rerank_score"] == 0.05
+    assert out["status"] == "answered"

@@ -101,7 +101,27 @@ def test_single_doc_minmax_norm_and_single_letter_specificity():
     ret.index([{"doc_id": "only", "title": "Apple", "text": "Apple revenue report."}])
     out = ret.retrieve("Apple revenue", top_k=5)
     assert len(out["results"]) == 1
+    assert out["results"][0]["bm25_score"] == 1.0
+    assert out["results"][0]["dense_score"] == 1.0
     assert out["results"][0]["hybrid_score"] == 1.0
+
+    # Zero lexical overlap on N=1 must stay 0.0 for bm25_score (not inflated by _minmax_norm)
+    out_no_lex = ret.retrieve("quantum physics", top_k=5)
+    assert out_no_lex["results"][0]["bm25_score"] == 0.0
+
+    # Zero lexical overlap + negative/orthogonal dense similarity must clamp to 0.0
+    ret_orth = AdaptiveHybridRetriever(
+        embed_fn=lambda texts: np.asarray(
+            [[1.0, 0.0] if "apple" in t.lower() else [-1.0, 0.0] for t in texts],
+            dtype=np.float32,
+        ),
+        rerank_fn=lambda q, t: [0.1 for _ in t],
+    )
+    ret_orth.index([{"doc_id": "only", "title": "Apple", "text": "Apple revenue report."}])
+    out_orth = ret_orth.retrieve("quantum physics", top_k=5)
+    assert out_orth["results"][0]["bm25_score"] == 0.0
+    assert out_orth["results"][0]["dense_score"] == 0.0
+    assert out_orth["results"][0]["hybrid_score"] == 0.0
 
     # Single-letter 'I' and 'A' must not inflate lexical specificity
     lam_plain = ret.compute_lexical_specificity("I saw a small cat")

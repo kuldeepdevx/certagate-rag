@@ -281,14 +281,112 @@ def test_joint_top2_entailment_and_repair_gating_and_strict_overwrite():
     assert high_out["verification"]["er"] == 0.0
     assert high_out["status"] == "abstained"
 
-    # Non-abstaining low-risk contradiction: strict improvement avoids no-op overwrite
+    # Non-abstaining low-risk + web_triggered: strict improvement avoids no-op overwrite
     low_con = guard.guard_and_repair(
         query="Q",
         draft_answer="Unsupported claim here.",
         evidence=[{"title": None, "text": None, "snippet": "Valid snippet body"}],
         generate_fn=lambda _: "Still unsupported.",
-        risk_level="high",
+        risk_level="low",
+        web_triggered=True,
     )
     assert low_con["repair_attempted"] is True
+    assert low_con["status"] == "answered"
+    assert low_con["final_answer"] == "Unsupported claim here."
+
+    seen_repair_prompts = []
+    guard.guard_and_repair(
+        query="Q",
+        draft_answer="Unsupported claim here.",
+        evidence=[
+            {"title": "Good", "text": "Relevant passage", "rerank_score": 0.90},
+            {"title": "LowRR", "text": "Noise distractor entry", "rerank_score": 0.05},
+        ],
+        generate_fn=lambda p: seen_repair_prompts.append(p) or "Still unsupported.",
+        risk_level="high",
+    )
+    assert "Relevant passage" in seen_repair_prompts[0]
+    assert "Noise distractor entry" not in seen_repair_prompts[0]
+
     prompt = guard.build_repair_prompt("Q", "Draft", [{"title": None, "text": None, "snippet": "Valid snippet"}])
     assert "Valid snippet" in prompt
+    assert "contains unverified claims" not in prompt
+    assert "Keep the revised answer concise" in prompt
+
+
+def test_short_span_verbatim_grounding_and_negation_ragtruth_guards():
+    def _neutral_nli(pairs):
+        out = []
+        for premise, hyp in pairs:
+            pl = premise.lower()
+            if "zero reduction" in pl or "opposing acme" in pl:
+                out.append({"entailment": 0.02, "contradiction": 0.90, "neutral": 0.08})
+            elif "not sydney" in pl or "false that" in pl or "denied" in pl:
+                out.append({"entailment": 0.02, "contradiction": 0.45, "neutral": 0.53})
+            else:
+                out.append({"entailment": 0.10, "contradiction": 0.05, "neutral": 0.85})
+        return out
+
+    guard = RiskAdaptiveNLIGuard(SharedNLIScorer(nli_fn=_neutral_nli), faithfulness_threshold=0.30)
+
+    # 1. Single-sentence <= 4-word answer grounded verbatim updates entailed_passages and avoids abstention
+    ok = guard.verify(
+        query="As of 2026, who founded Acme?",
+        answer="As of 2026, Henrik Lindqvist [Web: en.wikipedia.org, 2026].",
+        evidence=[{"title": "Acme", "text": "Acme was founded by Henrik Lindqvist in Oslo.", "rerank_score": 0.90}],
+        risk_level="high",
+        web_triggered=True,
+    )
+    assert ok["er"] == 1.0
+    assert ok["should_abstain"] is False
+    assert len(ok["entailed_passages"]) == 1
+
+    # 1b. Updating per_ev_ent also preserves support_passages for max_claim_entropy when an opposing passage exists
+    conflict_span = guard.verify(
+        query="Who founded Acme?",
+        answer="Henrik Lindqvist.",
+        evidence=[
+            {"title": "Acme A", "text": "Acme was founded by Henrik Lindqvist in Oslo.", "rerank_score": 0.90, "credibility": 0.90},
+            {"title": "Acme B", "text": "Opposing Acme registry states someone else founded it.", "rerank_score": 0.90, "credibility": 0.40},
+        ],
+        risk_level="high",
+        web_triggered=True,
+    )
+    assert conflict_span["disagreement_entropy"] >= 0.85
+    assert conflict_span["abstain_reason"] == "irreconcilable_conflict"
+
+    # 2. Bare trivial spans ("Yes"/"No"/"True"/"False"/"None"/"Unknown") must NOT trigger verbatim span grounding
+    for trivial in ("Yes.", "No.", "True.", "False.", "None.", "Unknown."):
+        bare = guard.verify(
+            query="Did Acme expand?",
+            answer=trivial,
+            evidence=[{"title": "Acme", "text": "Yes, no, true, false, none, unknown in Acme text.", "rerank_score": 0.90}],
+            risk_level="high",
+        )
+        assert bare["er"] == 0.0
+        assert bare["should_abstain"] is True
+
+    # 3. Negation cues ("not", "false", "denied") must NOT trigger verbatim span grounding
+    for neg_text in (
+        "The capital of Australia is not Sydney; it is Canberra.",
+        "Report notes it is false that Sydney is the capital.",
+        "Officials denied Sydney was chosen as the capital.",
+    ):
+        neg = guard.verify(
+            query="What is the capital of Australia?",
+            answer="Sydney.",
+            evidence=[{"title": "Australia", "text": neg_text, "rerank_score": 0.90}],
+            risk_level="high",
+        )
+        assert neg["er"] == 0.0
+        assert neg["should_abstain"] is True
+
+    # 4. Multi-sentence RAGTruth responses must NOT trigger single-sentence short-span boost
+    multi = guard.verify(
+        query="Summarize the business.",
+        answer="It serves great coffee. Founded in 1998.",
+        evidence=[{"title": "Review", "text": "The neighboring shop was founded in 1998. This cafe serves tea."}],
+        risk_level="high",
+    )
+    assert multi["er"] == 0.0
+    assert multi["should_abstain"] is True

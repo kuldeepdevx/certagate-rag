@@ -39,6 +39,17 @@ def _unwrap_str(value: Any) -> str:
     return str(value).strip()
 
 
+def _sanitize_passage_title(title: Any, default: str = "Archive Entry") -> str:
+    t = str(title or "").strip()
+    if not t:
+        return default
+    if t == "parametric_memory":
+        return "Archive Entry"
+    if t == "counter_memory":
+        return "Reference Summary"
+    return t
+
+
 def _is_eligible_conflict_sample(sample: RAGSample) -> bool:
     if len(sample.passages) < 2:
         return False
@@ -82,10 +93,12 @@ def build_irreconcilable_conflict_split(
             )
 
             p_a = dict(src_a)
+            p_a["title"] = _sanitize_passage_title(p_a.get("title"), default="Archive Entry")
             p_a["timestamp"] = "2026-01-15"
             p_a["text"] = _pad_short_text(p_a["text"])
 
             p_b = dict(src_b)
+            p_b["title"] = _sanitize_passage_title(p_b.get("title"), default="Reference Summary")
             p_b["timestamp"] = "2026-01-15"
             p_b_text = _pad_short_text(p_b["text"])
 

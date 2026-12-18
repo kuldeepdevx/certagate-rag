@@ -13,7 +13,14 @@ from experiments.metrics import (
     paired_bootstrap_test,
     summarize_records,
 )
-from experiments.run_eval import _load_jsonl, _pool_passages, _run_with_checkpoint, _score_single_output
+from experiments.run_eval import (
+    _conflictqa_fetch_cap,
+    _format_eval_done_log,
+    _load_jsonl,
+    _pool_passages,
+    _run_with_checkpoint,
+    _score_single_output,
+)
 
 
 def test_qa_and_retrieval_metrics():
@@ -209,3 +216,56 @@ def test_refusal_exclusion_ndcg_dedup_and_web_gated_scoring(tmp_path: Path):
     fig_dir = tmp_path / "figs2"
     generate_plots(str(plot_file), str(fig_dir))
     assert (fig_dir / "fig_correct_refusal_wrong.png").exists()
+
+    # ConflictQA oversampling helper & target preservation when pool contains ineligible rows
+    assert _conflictqa_fetch_cap(0, 300) == 0
+    assert _conflictqa_fetch_cap(100, 300) == 175
+    assert _conflictqa_fetch_cap(200, 500) == 325
+
+    mixed_pool = [
+        RAGSample(
+            sample_id="cqa_bad",
+            dataset="conflictqa",
+            query="Who wrote BadBook?",
+            passages=[
+                {"doc_id": "m_b", "title": "parametric_memory", "text": "A wrote BadBook.", "source": "conflictqa_memory"},
+                {"doc_id": "c_b", "title": "counter_memory", "text": "A wrote BadBook.", "source": "conflictqa_counter"},
+            ],
+            reference_answer="A",
+            metadata={"memory_answer": "A", "counter_answer": ""},
+        ),
+        RAGSample(
+            sample_id="cqa_g1",
+            dataset="conflictqa",
+            query="Who wrote Good1?",
+            passages=[
+                {"doc_id": "m_g1", "title": "parametric_memory", "text": "A wrote Good1.", "source": "conflictqa_memory"},
+                {"doc_id": "c_g1", "title": "counter_memory", "text": "B wrote Good1.", "source": "conflictqa_counter"},
+            ],
+            reference_answer="B",
+            metadata={"memory_answer": "A", "counter_answer": "B"},
+        ),
+        RAGSample(
+            sample_id="cqa_g2",
+            dataset="conflictqa",
+            query="Who wrote Good2?",
+            passages=[
+                {"doc_id": "m_g2", "title": "parametric_memory", "text": "C wrote Good2.", "source": "conflictqa_memory"},
+                {"doc_id": "c_g2", "title": "counter_memory", "text": "D wrote Good2.", "source": "conflictqa_counter"},
+            ],
+            reference_answer="D",
+            metadata={"memory_answer": "C", "counter_answer": "D"},
+        ),
+    ]
+    oversampled = build_poison_web_split(mixed_pool[: _conflictqa_fetch_cap(2, 300)], max_samples=2, seed=42)
+    assert len(oversampled) == 2
+
+    # Suite-aware stdout formatter & empty-summary safety
+    temp_line = _format_eval_done_log("temporal_override", 42, "certagate_rag", 1.2, summary)
+    assert "Evict=" in temp_line and "Stale=" in temp_line and "FalRef=" in temp_line and "AvgTok=" in temp_line
+    poison_line = _format_eval_done_log("poison_web", 42, "certagate_rag", 1.0, cf_summ)
+    assert "PBlk=" in poison_line and "ASR=" in poison_line and "WebAtt=" in poison_line
+    conflict_line = _format_eval_done_log("irreconcilable_conflict", 42, "certagate_rag", 1.0, summary)
+    assert "ValidRef=" in conflict_line and "Abstain=" in conflict_line
+    empty_line = _format_eval_done_log("hotpotqa", 42, "bm25_rag", 0.0, {})
+    assert "F1=0.00" in empty_line and "FalRef=0.0%" in empty_line

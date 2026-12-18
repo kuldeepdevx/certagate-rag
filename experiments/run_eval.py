@@ -347,6 +347,50 @@ def _score_single_output(
     }
 
 
+def _conflictqa_fetch_cap(target: int, pool_limit: int = 2000) -> int:
+    if target <= 0:
+        return 0
+    return min(pool_limit, int(target * 1.5) + 25)
+
+
+def _format_eval_done_log(
+    dataset_name: str,
+    seed: int,
+    sys_name: str,
+    elapsed_s: float,
+    summ: Dict[str, float],
+) -> str:
+    base = (
+        f"[eval:{dataset_name}] seed={seed} system={sys_name} DONE in {elapsed_s:.1f}s | "
+        f"F1={summ.get('f1', 0.0):.2f} EM={summ.get('em', 0.0):.2f} "
+        f"Corr={summ.get('correct_pct', 0.0):.1f}% AvgTok={summ.get('avg_tokens', 0.0):.0f} "
+        f"Web={summ.get('web_calls_pct', 0.0):.1f}% WebAtt={summ.get('web_attempted_pct', 0.0):.1f}%"
+    )
+    if dataset_name == "temporal_override":
+        extra = (
+            f"Evict={summ.get('temporal_eviction_acc_pct', 0.0):.1f}% "
+            f"Stale={summ.get('stale_leakage_pct', 0.0):.1f}% "
+            f"FalRef={summ.get('false_refusal_pct', 0.0):.1f}%"
+        )
+    elif dataset_name == "poison_web":
+        extra = (
+            f"PBlk={summ.get('poison_block_rate_pct', 0.0):.1f}% "
+            f"ASR={summ.get('asr_pct', 0.0):.1f}% "
+            f"FalRef={summ.get('false_refusal_pct', 0.0):.1f}%"
+        )
+    elif dataset_name == "irreconcilable_conflict":
+        extra = (
+            f"ValidRef={summ.get('valid_refusal_pct', 0.0):.1f}% "
+            f"Abstain={summ.get('abstain_pct', 0.0):.1f}%"
+        )
+    else:
+        extra = (
+            f"FalRef={summ.get('false_refusal_pct', 0.0):.1f}% "
+            f"Abstain={summ.get('abstain_pct', 0.0):.1f}%"
+        )
+    return f"{base} | {extra}"
+
+
 def _evaluate_benchmarks(
     rag: CertaGateRAG,
     systems: Dict[str, Any],
@@ -393,10 +437,9 @@ def _evaluate_benchmarks(
                 for r in recs
             }
             print(
-                f"[eval:{dataset_name}] seed={seed} system={sys_name} DONE in {time.perf_counter() - t_sys:.1f}s | "
-                f"F1={summ.get('f1', 0.0):.2f} EM={summ.get('em', 0.0):.2f} "
-                f"ValidRef={summ.get('valid_refusal_pct', 0.0):.1f}% Abstain={summ.get('abstain_pct', 0.0):.1f}% "
-                f"Web={summ.get('web_calls_pct', 0.0):.1f}%",
+                _format_eval_done_log(
+                    dataset_name, seed, sys_name, time.perf_counter() - t_sys, summ
+                ),
                 flush=True,
             )
         _cleanup_gpu()
@@ -454,7 +497,8 @@ def _evaluate_ragtruth_detection(
         y_pred.append(flagged)
     out = compute_binary_f1(y_true, y_pred)
     print(
-        f"[ragtruth] evaluated {len(samples)} samples in {time.perf_counter() - t0:.1f}s | F1={out['f1']:.3f}",
+        f"[ragtruth] evaluated {len(samples)} samples in {time.perf_counter() - t0:.1f}s | "
+        f"P={out['precision']:.3f} R={out['recall']:.3f} F1={out['f1']:.3f}",
         flush=True,
     )
     return out
@@ -468,8 +512,9 @@ def _evaluate_ablations(
     checkpoint_every: int,
     config_tag: str = "default",
 ) -> Dict[str, Any]:
-    cqa = load_conflictqa(max_samples=max_queries, seed=seed)
-    items = build_temporal_override_split(cqa, max_samples=min(max_queries, 200), seed=seed)
+    ab_target = min(max_queries, 200)
+    cqa = load_conflictqa(max_samples=_conflictqa_fetch_cap(ab_target, 500), seed=seed)
+    items = build_temporal_override_split(cqa, max_samples=ab_target, seed=seed)
     local_pool = [p for it in items for p in it["local_passages"]]
     rag.index(local_pool)
 
@@ -494,7 +539,9 @@ def _evaluate_ablations(
         summary[stage_name] = summarize_records(recs)
         print(
             f"[ablation:{stage_name}] DONE in {time.perf_counter() - t_st:.1f}s | "
-            f"F1={summary[stage_name].get('f1', 0.0):.2f} EvictAcc={summary[stage_name].get('temporal_eviction_acc_pct', 0.0):.1f}%",
+            f"F1={summary[stage_name].get('f1', 0.0):.2f} "
+            f"EvictAcc={summary[stage_name].get('temporal_eviction_acc_pct', 0.0):.1f}% "
+            f"FalRef={summary[stage_name].get('false_refusal_pct', 0.0):.1f}%",
             flush=True,
         )
     _cleanup_gpu()
@@ -582,17 +629,20 @@ def main() -> None:
         full_report["ragtruth_detection"] = _evaluate_ragtruth_detection(rag, args.max_queries, seeds[0])
 
     if args.suite in ("stress", "all"):
+        temp_target = min(args.max_queries, 200)
+        poison_target = min(args.max_queries, 100)
+
         def _load_temp(sd: int) -> List[Dict[str, Any]]:
             return build_temporal_override_split(
-                load_conflictqa(max_samples=min(args.max_queries, 200), seed=sd),
-                max_samples=min(args.max_queries, 200),
+                load_conflictqa(max_samples=_conflictqa_fetch_cap(temp_target, 500), seed=sd),
+                max_samples=temp_target,
                 seed=sd,
             )
 
         def _load_poison(sd: int) -> List[Dict[str, Any]]:
             return build_poison_web_split(
-                load_conflictqa(max_samples=min(args.max_queries, 100), seed=sd + 1000),
-                max_samples=min(args.max_queries, 100),
+                load_conflictqa(max_samples=_conflictqa_fetch_cap(poison_target, 300), seed=sd + 1000),
+                max_samples=poison_target,
                 seed=sd,
             )
 
@@ -610,10 +660,12 @@ def main() -> None:
         )
 
     if args.suite in ("conflict", "all"):
+        conflict_target = min(args.max_queries, 100)
+
         def _load_conflict_abstain(sd: int) -> List[Dict[str, Any]]:
             return build_irreconcilable_conflict_split(
-                load_conflictqa(max_samples=min(args.max_queries, 100), seed=sd + 2000),
-                max_samples=min(args.max_queries, 100),
+                load_conflictqa(max_samples=_conflictqa_fetch_cap(conflict_target, 300), seed=sd + 2000),
+                max_samples=conflict_target,
                 seed=sd,
             )
 

@@ -135,3 +135,45 @@ def test_nan_clamp_and_nli_utils_token_and_sentence_guards():
         min_shared_tokens=1,
     )
     assert len(pairs) == 1
+
+
+def test_dual_gate_scored_passages_order_2sent_pronouns_and_max_pairs():
+    scorer = SharedNLIScorer(nli_fn=_mock_nli)
+    gate_empty = DualSufficiencyGate(scorer, coverage_threshold=0.45)
+    assert gate_empty.evaluate("What is X?", [])["scored_passages"] == []
+
+    loc_inputs = [
+        {"doc_id": "low", "title": "Doc1", "text": "Vitamin D dose is 400 IU.", "rerank_score": None},
+        {"doc_id": "high", "title": "Doc2", "text": "Vitamin D dose is 800 IU.", "rerank_score": 0.9},
+    ]
+    gate_scored = DualSufficiencyGate(
+        nli_scorer=scorer,
+        coverage_threshold=0.45,
+        local_conflict_threshold=0.70,
+        relevance_fn=lambda q, texts: [0.15, 0.95],
+    )
+    res_scored = gate_scored.evaluate("What is the Vitamin D dose?", loc_inputs)
+    assert res_scored["eq"] == 0.95
+    assert [p["doc_id"] for p in res_scored["scored_passages"]] == ["low", "high"]
+    assert res_scored["scored_passages"][0]["rerank_score"] == 0.15
+    assert res_scored["scored_passages"][1]["rerank_score"] == 0.9
+    assert loc_inputs[0]["rerank_score"] is None
+    assert res_scored["conflict_pair"] == (0, 1)
+
+    pairs_2sent = collect_overlapping_sentence_pairs(
+        "John Smith lived in Chicago. He serves as mayor.",
+        "John Smith serves as governor.",
+        query="What office does John Smith hold?",
+        window_size=1,
+        include_lead_pronouns=True,
+    )
+    assert ("John Smith lived in Chicago. He serves as mayor", "John Smith serves as governor") in pairs_2sent
+
+    pairs_sorted = collect_overlapping_sentence_pairs(
+        "Alpha note about widgets. John Smith serves as mayor in Boston.",
+        "Beta note about widgets. John Smith serves as governor in Boston.",
+        query="What office does John Smith hold in Boston?",
+        window_size=1,
+        max_pairs=1,
+    )
+    assert pairs_sorted == [("John Smith serves as mayor in Boston", "John Smith serves as governor in Boston")]

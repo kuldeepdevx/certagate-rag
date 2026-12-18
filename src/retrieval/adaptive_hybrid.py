@@ -213,7 +213,11 @@ class AdaptiveHybridRetriever:
         pool_k = min(n_docs, max(top_n_candidates * 5, 100))
 
         q_tokens = _tokenize(query)
-        bm25_raw = np.asarray(self._bm25.get_scores(q_tokens), dtype=np.float32)
+        if n_docs == 1:
+            overlap = float(len(set(q_tokens) & set(_tokenize(passage_text(self.passages[0])))))
+            bm25_raw = np.asarray([overlap], dtype=np.float32)
+        else:
+            bm25_raw = np.asarray(self._bm25.get_scores(q_tokens), dtype=np.float32)
         top_bm25_idx = set(np.argsort(-bm25_raw)[:pool_k].tolist())
 
         q_vec = self._get_embeddings([query], is_query=True)
@@ -249,7 +253,10 @@ class AdaptiveHybridRetriever:
         )
 
         bm25_norm = _minmax_norm(pool_bm25)
-        dense_norm = _minmax_norm(pool_dense)
+        if n_docs == 1 and pool_dense.size == 1:
+            dense_norm = np.asarray([min(1.0, max(0.0, float(pool_dense[0])))], dtype=np.float32)
+        else:
+            dense_norm = _minmax_norm(pool_dense)
         hybrid_scores = alpha * bm25_norm + (1.0 - alpha) * dense_norm
 
         order = np.argsort(-hybrid_scores)[: min(top_n_candidates, len(pool_indices))]

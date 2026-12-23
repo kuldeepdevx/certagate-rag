@@ -354,3 +354,32 @@ def test_step1_low_auth_hints_obfuscation_outliers_and_pronoun_eviction():
     )
     assert ev_2sent["evicted_count"] == 1
     assert ev_2sent["evicted_local"][0]["doc_id"] == "temp_2sent"
+
+
+def test_evict_superseded_local_handles_undated_and_2023_docs():
+    filt = WebTrustTemporalFilter(high_credibility=0.70, supersession_contradict_threshold=0.60)
+    scorer = SharedNLIScorer(
+        nli_fn=lambda pairs: [
+            {"entailment": 0.02, "contradiction": 0.91, "neutral": 0.07}
+            for _ in pairs
+        ]
+    )
+    ev_out = filt.evict_superseded_local(
+        local_passages=[
+            {"doc_id": "undated_doc", "timestamp": None, "text": "Acme CEO is Alice Brown."},
+            {"doc_id": "doc_2023", "timestamp": "2023-09-01", "text": "Acme CEO is Alice Brown."},
+        ],
+        web_passages=[
+            {
+                "url": "https://reuters.com/acme-2026",
+                "domain": "reuters.com",
+                "timestamp": "2026-02-01",
+                "credibility": 0.85,
+                "text": "Acme CEO is Bob Green.",
+            }
+        ],
+        nli_scorer=scorer,
+        query="As of 2026, who is the CEO of Acme?",
+    )
+    assert ev_out["evicted_count"] == 2
+    assert {d["doc_id"] for d in ev_out["evicted_local"]} == {"undated_doc", "doc_2023"}

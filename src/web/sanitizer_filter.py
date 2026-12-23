@@ -74,10 +74,14 @@ class WebTrustTemporalFilter:
         self,
         min_credibility: float = 0.45,
         high_credibility: float = 0.70,
-        supersession_contradict_threshold: float = 0.70,
+        supersession_contradict_threshold: float = 0.60,
         corroboration_min_sources: int = 2,
         assume_undated_local_older: bool = True,
         weights: Optional[Dict[str, float]] = None,
+        high_auth_suffixes: Optional[Tuple[str, ...]] = None,
+        high_auth_domains: Optional[Tuple[str, ...]] = None,
+        med_high_domains: Optional[Tuple[str, ...]] = None,
+        low_auth_hints: Optional[Tuple[str, ...]] = None,
     ):
         self.min_credibility = min_credibility
         self.high_credibility = high_credibility
@@ -89,6 +93,10 @@ class WebTrustTemporalFilter:
             "date_presence": 0.25,
             "text_density": 0.25,
         }
+        self.high_auth_suffixes = tuple(high_auth_suffixes) if high_auth_suffixes is not None else HIGH_AUTH_SUFFIXES
+        self.high_auth_domains = tuple(high_auth_domains) if high_auth_domains is not None else HIGH_AUTH_DOMAINS
+        self.med_high_domains = tuple(med_high_domains) if med_high_domains is not None else MED_HIGH_DOMAINS
+        self.low_auth_hints = tuple(low_auth_hints) if low_auth_hints is not None else LOW_AUTH_HINTS
 
     @staticmethod
     def sanitize_text(text: str) -> Tuple[str, bool]:
@@ -125,18 +133,17 @@ class WebTrustTemporalFilter:
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return cleaned, injection_detected
 
-    @staticmethod
-    def score_authority(domain: str) -> float:
+    def score_authority(self, domain: str) -> float:
         d = (domain or "").lower().strip()
         if not d:
             return 0.20
-        if any(d == dom or d.endswith("." + dom) for dom in HIGH_AUTH_DOMAINS):
+        if any(d == dom or d.endswith("." + dom) for dom in self.high_auth_domains):
             return 1.00
-        if any(d.endswith(sfx) for sfx in HIGH_AUTH_SUFFIXES):
+        if any(d.endswith(sfx) for sfx in self.high_auth_suffixes):
             return 1.00
-        if any(d == dom or d.endswith("." + dom) for dom in MED_HIGH_DOMAINS):
+        if any(d == dom or d.endswith("." + dom) for dom in self.med_high_domains):
             return 0.80
-        if any(hint in d for hint in LOW_AUTH_HINTS):
+        if any(hint in d for hint in self.low_auth_hints):
             return 0.15
         if d.endswith(".org"):
             return 0.55

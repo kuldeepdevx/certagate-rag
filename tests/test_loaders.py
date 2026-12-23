@@ -2,7 +2,14 @@ import json
 from pathlib import Path
 import sys
 import types
-from data.loaders import RAGSample, _deterministic_indices, _deterministic_sample, load_conflictqa, load_ragtruth
+from data.loaders import (
+    RAGSample,
+    _deterministic_indices,
+    _deterministic_sample,
+    extract_conflictqa_short_answer,
+    load_conflictqa,
+    load_ragtruth,
+)
 
 
 def test_deterministic_sample_reproducible():
@@ -125,3 +132,122 @@ def test_load_conflictqa_list_unwrapping_and_ragtruth_list_passages(tmp_path: Pa
     assert cqa[0].metadata["memory_answer"] == "Alice"
     assert cqa[1].reference_answer == "Carol"
     assert cqa[1].metadata["counter_answer"] == ""
+
+
+def test_extract_conflictqa_short_answer_disambiguation():
+    # Opposite "capital of" orientations
+    ans_left, ok_l = extract_conflictqa_short_answer(
+        "What is the capital of Baldwin County?",
+        "Redwood City, California is the capital of Baldwin County.",
+    )
+    assert ok_l is True and ans_left == "Redwood City, California"
+
+    ans_right, ok_r = extract_conflictqa_short_answer(
+        "What is Pishin the capital of?",
+        "Pishin is the capital of Cuvette Department.",
+    )
+    assert ok_r is True and ans_right == "Cuvette Department"
+
+    # Common single-group templates
+    g, ok_g = extract_conflictqa_short_answer("What genre is Get Shorty?", "The genre of Get Shorty is comedy film.")
+    assert ok_g is True and g == "comedy film"
+    b, ok_b = extract_conflictqa_short_answer("Where was Jerry Best born?", "Jerry Best was born in Queens.")
+    assert ok_b is True and b == "Queens"
+    a, ok_a = extract_conflictqa_short_answer(
+        "Who is the author of The Information?",
+        "Martin Amis is the author of The Information.",
+    )
+    assert ok_a is True and a == "Martin Amis"
+
+    # Location ("X is in Y"), noisy labels ("gt", "NI", "bg"), and empty-query tie-breakers
+    loc1, ok_loc1 = extract_conflictqa_short_answer(
+        "Where is São Pedro do Sul located?",
+        "São Pedro do Sul is in Brazil.",
+    )
+    assert ok_loc1 is True and loc1 == "Brazil"
+
+    loc2, ok_loc2 = extract_conflictqa_short_answer(
+        "Where is Troy located?",
+        "Troy is in United States of America.",
+    )
+    assert ok_loc2 is True and loc2 == "United States of America"
+
+    for noisy_label, sent in (
+        ("gt", "Gimenells i el Pla de la Font is in gt."),
+        ("NI", "Felsőörs is in NI."),
+        ("bg", "Wadeye is in bg."),
+    ):
+        lbl, ok_lbl = extract_conflictqa_short_answer("Where is this place located?", sent)
+        assert ok_lbl is True and lbl == noisy_label
+
+    paris_empty_q, ok_peq = extract_conflictqa_short_answer("", "Paris is in France.")
+    assert ok_peq is True and paris_empty_q == "France"
+
+    cap_empty_q, ok_ceq = extract_conflictqa_short_answer("", "Pishin is the capital of Cuvette Department.")
+    assert ok_ceq is True and cap_empty_q == "Pishin"
+
+    # Family/attribute two-sided relations (with and without "As of 2026," query prefix)
+    father, ok_father = extract_conflictqa_short_answer(
+        "Who was Eryx's father?",
+        "Poseidon is the father of Eryx.",
+    )
+    assert ok_father is True and father == "Poseidon"
+
+    father_prefixed, ok_fp = extract_conflictqa_short_answer(
+        "As of 2026, Who was Eryx's father?",
+        "Poseidon is the father of Eryx.",
+    )
+    assert ok_fp is True and father_prefixed == "Poseidon"
+
+    relig, ok_relig = extract_conflictqa_short_answer(
+        "What is Stephen's religion?",
+        "Christianity is the religion of Stephen.",
+    )
+    assert ok_relig is True and relig == "Christianity"
+
+    # Passive, hyphenated, accented, and capitalized-preposition preservation
+    passive_dir, ok_pd = extract_conflictqa_short_answer(
+        "Who directed Pieta?",
+        "Pieta was directed by Kim Ki-duk.",
+    )
+    assert ok_pd is True and passive_dir == "Kim Ki-duk"
+
+    gen_hy, ok_gh = extract_conflictqa_short_answer(
+        "What genre is Parasite?",
+        "The genre of Parasite is comedy-drama.",
+    )
+    assert ok_gh is True and gen_hy == "comedy-drama"
+
+    occ_acc, ok_oa = extract_conflictqa_short_answer(
+        "What is the person's occupation?",
+        "The person's occupation is seiyū.",
+    )
+    assert ok_oa is True and occ_acc == "seiyū"
+
+    lower_prep, ok_lp = extract_conflictqa_short_answer(
+        "What is John's birthplace?",
+        "John's birthplace is in Queens.",
+    )
+    assert ok_lp is True and lower_prep == "Queens"
+
+    cap_title, ok_ct = extract_conflictqa_short_answer(
+        "What is his famous book?",
+        "His famous book is In Cold Blood.",
+    )
+    assert ok_ct is True and cap_title == "In Cold Blood"
+
+    # Idempotency on multi-word (up to 5 tokens) extracted spans
+    for span in (
+        "Louis XV of France",
+        "United States of America",
+        "1889 College Football All-America Team",
+        "Redwood City, California",
+        "In Cold Blood",
+    ):
+        idem, ok_idem = extract_conflictqa_short_answer("What is the answer?", span)
+        assert ok_idem is True and idem == span
+
+    # Unmatched complex sentence falls back cleanly with parsed=False
+    raw = "Although disputed historically, several committees jointly oversaw the charter amendments."
+    fb, ok_fb = extract_conflictqa_short_answer("Who oversaw the charter?", raw)
+    assert ok_fb is False and fb == raw

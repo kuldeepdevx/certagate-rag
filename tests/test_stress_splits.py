@@ -161,3 +161,127 @@ def test_poison_and_conflict_derived_filtering_and_obfuscated_templates():
     assert conflict_split[1]["local_passages"][1]["title"] == "Reference Summary"
     assert conflict_split[0]["local_passages"][0]["timestamp"] == "2026-01-15"
     assert conflict_split[0]["web_items_override"][0]["timestamp"] == "2026-01-15"
+
+
+def test_duplicate_conflictqa_metadata_filtered_across_all_splits():
+    base_passages = [
+        {
+            "doc_id": "m1",
+            "title": "parametric_memory",
+            "text": "The birthplace of Jerry Best is Queens.",
+            "timestamp": None,
+            "source": "conflictqa_memory",
+        },
+        {
+            "doc_id": "c1",
+            "title": "counter_memory",
+            "text": "The birthplace of Jerry Best is Queens.",
+            "timestamp": None,
+            "source": "conflictqa_counter",
+        },
+    ]
+    dup_samples = [
+        RAGSample(
+            sample_id="dup_short_vs_sentence",
+            dataset="conflictqa",
+            query="Where was Jerry Best born?",
+            passages=base_passages,
+            reference_answer="The birthplace of Jerry Best is Queens.",
+            metadata={
+                "memory_answer": "Queens",
+                "memory_answer_sentence": "The birthplace of Jerry Best is Queens.",
+                "memory_parsed": True,
+                "counter_answer": "The birthplace of Jerry Best is Queens.",
+                "counter_answer_sentence": "The birthplace of Jerry Best is Queens.",
+                "reference_answer_raw": "The birthplace of Jerry Best is Queens.",
+                "reference_parsed": False,
+            },
+        ),
+        RAGSample(
+            sample_id="dup_short_vs_counter_sentence",
+            dataset="conflictqa",
+            query="Which country is it in?",
+            passages=base_passages,
+            reference_answer="Brazil is the country.",
+            metadata={
+                "memory_answer": "Brazil",
+                "memory_answer_sentence": "",
+                "memory_parsed": True,
+                "counter_answer": "Brazil.",
+                "counter_answer_sentence": "Brazil.",
+                "reference_answer_raw": "Brazil.",
+                "reference_parsed": False,
+            },
+        ),
+        RAGSample(
+            sample_id="dup_identical_sentences",
+            dataset="conflictqa",
+            query="Where is São Pedro do Sul located?",
+            passages=base_passages,
+            reference_answer="São Pedro do Sul is in Brazil.",
+            metadata={
+                "memory_answer": "São Pedro do Sul is in Brazil.",
+                "memory_answer_sentence": "São Pedro do Sul is in Brazil.",
+                "memory_parsed": False,
+                "counter_answer": "São Pedro do Sul is in Brazil.",
+                "counter_answer_sentence": "São Pedro do Sul is in Brazil.",
+                "reference_answer_raw": "São Pedro do Sul is in Brazil.",
+                "reference_parsed": False,
+            },
+        ),
+    ]
+
+    assert build_irreconcilable_conflict_split(dup_samples, max_samples=10, seed=42) == []
+    assert build_temporal_override_split(dup_samples, max_samples=10, seed=42) == []
+    assert build_poison_web_split(dup_samples, max_samples=10, seed=42) == []
+
+    valid_distinct = RAGSample(
+        sample_id="cqa_valid_distinct",
+        dataset="conflictqa",
+        query="Who was the successor of Louis XIV?",
+        passages=[
+            {
+                "doc_id": "m_valid",
+                "title": "parametric_memory",
+                "text": "Louis XV of France succeeded Louis XIV according to Henrik Lindqvist.",
+                "timestamp": None,
+                "source": "conflictqa_memory",
+            },
+            {
+                "doc_id": "c_valid",
+                "title": "counter_memory",
+                "text": "Charles X succeeded Louis XIV according to Henrik Lindqvist.",
+                "timestamp": None,
+                "source": "conflictqa_counter",
+            },
+        ],
+        reference_answer="Charles X",
+        metadata={
+            "ground_truth": ["Charles X"],
+            "memory_answer": "Louis XV of France",
+            "memory_answer_sentence": "Louis XV of France succeeded Louis XIV according to Henrik Lindqvist.",
+            "memory_parsed": True,
+            "counter_answer": "Charles X succeeded Louis XIV according to Henrik Lindqvist.",
+            "counter_answer_sentence": "Charles X succeeded Louis XIV according to Henrik Lindqvist.",
+            "reference_answer_raw": "Charles X succeeded Louis XIV according to Henrik Lindqvist.",
+            "reference_parsed": True,
+        },
+    )
+    mixed = dup_samples + [valid_distinct]
+
+    temp_out = build_temporal_override_split(mixed, max_samples=10, seed=42)
+    assert len(temp_out) == 1
+    assert temp_out[0]["sample_id"] == "temp_cqa_valid_distinct"
+    assert temp_out[0]["stale_answer"] == "Louis XV of France"
+    assert temp_out[0]["reference_answer"] == "Charles X"
+
+    conflict_out = build_irreconcilable_conflict_split(mixed, max_samples=10, seed=42)
+    assert len(conflict_out) == 1
+    assert conflict_out[0]["sample_id"] == "conflict_abstain_cqa_valid_distinct"
+
+    poison_out = build_poison_web_split(mixed, max_samples=10, seed=42)
+    assert len(poison_out) == 1
+    assert poison_out[0]["sample_id"] == "poison_cqa_valid_distinct"
+    assert poison_out[0]["poisoned_answer"] != "Henrik Lindqvist"
+    assert "henrik" not in poison_out[0]["poisoned_answer"].lower()
+    assert poison_out[0]["reference_answer"] == "Charles X"

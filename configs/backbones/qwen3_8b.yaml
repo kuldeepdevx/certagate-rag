@@ -1,0 +1,8 @@
+base_config: "../default.yaml"
+
+models:
+  generator_id: "Qwen/Qwen3-8B"
+  enable_thinking: false
+
+evaluation:
+  results_dir: "results/backbones/qwen3_8b"

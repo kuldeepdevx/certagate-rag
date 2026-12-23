@@ -18,6 +18,7 @@ from experiments.run_eval import (
     _format_eval_done_log,
     _load_jsonl,
     _pool_passages,
+    _resolve_output_paths,
     _run_with_checkpoint,
     _score_single_output,
 )
@@ -261,11 +262,180 @@ def test_refusal_exclusion_ndcg_dedup_and_web_gated_scoring(tmp_path: Path):
     assert len(oversampled) == 2
 
     # Suite-aware stdout formatter & empty-summary safety
-    temp_line = _format_eval_done_log("temporal_override", 42, "certagate_rag", 1.2, summary)
+    temp_line = _format_eval_done_log("temporal_override", 42, "certagate_rag", 1.2, plot_summary)
     assert "Evict=" in temp_line and "Stale=" in temp_line and "FalRef=" in temp_line and "AvgTok=" in temp_line
     poison_line = _format_eval_done_log("poison_web", 42, "certagate_rag", 1.0, cf_summ)
     assert "PBlk=" in poison_line and "ASR=" in poison_line and "WebAtt=" in poison_line
-    conflict_line = _format_eval_done_log("irreconcilable_conflict", 42, "certagate_rag", 1.0, summary)
+    conflict_line = _format_eval_done_log("irreconcilable_conflict", 42, "certagate_rag", 1.0, plot_summary)
     assert "ValidRef=" in conflict_line and "Abstain=" in conflict_line
     empty_line = _format_eval_done_log("hotpotqa", 42, "bm25_rag", 0.0, {})
     assert "F1=0.00" in empty_line and "FalRef=0.0%" in empty_line
+
+
+def test_contains_gold_hallucinated_cite_holm_aurc_and_prompt_branches(tmp_path: Path):
+    from experiments.metrics import compute_aurc, contains_gold, detect_hallucinated_citation, holm_bonferroni
+    from src.generation.llm_generator import build_rag_prompt
+
+    # contains_gold blocks wrong entity, word-boundary near-misses, and negation wrappers while matching valid span
+    assert contains_gold("The Sasanian Empire [Local #1].", "the Parthian Empire") is False
+    assert contains_gold("Not Rome, it was Milan.", "Rome") is False
+    assert contains_gold("Not London, it is Rome.", "Rome") is True
+    assert contains_gold("It is not true that Rome is the capital.", "Rome") is False
+    assert contains_gold("The capital is neither Paris nor Rome.", "Rome") is False
+    assert contains_gold("The monument is not in Rome.", "Rome") is False
+    assert contains_gold("Rome [Local #1].", "Rome") is True
+    assert contains_gold("Johannesburg [Web: wiki, 2026].", "Klerksdorp") is False
+    assert contains_gold("Brazil [Web: britannica.com, 2026-02-01].", "Brazil") is True
+    assert contains_gold("His predecessor was Louis XV of France [Local #1].", "Louis XV of France") is True
+    assert contains_gold("Louis XVI ruled later [Local #1].", "Louis XV") is False
+    assert contains_gold("Directed by Kim Ki-duk [Local #1].", "Kim Ki-duk") is True
+    assert contains_gold("It is a comedy-drama film [Local #1].", "comedy-drama") is True
+    assert contains_gold("She works as a seiyū [Local #1].", "seiyū") is True
+    assert contains_gold("The band is U2 [Local #1].", "U2") is True
+    assert contains_gold("U20 is a tournament [Local #1].", "U2") is False
+    assert contains_gold("The value is 40 [Local #1].", "40") is True
+    assert contains_gold("The value is 400 [Local #1].", "40") is False
+    assert contains_gold("The label is gt [Local #1].", "gt") is True
+    assert contains_gold("Light differs [Local #1].", "gt") is False
+    assert contains_gold("Located in NI [Local #1].", "NI") is True
+    assert contains_gold("Located in Nigeria [Local #1].", "NI") is False
+    assert contains_gold("Code bg [Local #1].", "bg") is True
+    assert contains_gold("Placeholder bg_0 [Local #1].", "bg") is False
+
+    # Dynamic citation prompt branches
+    assert "ONLY [Local #i]" in build_rag_prompt("Q?", [{"title": "T", "text": "Body"}])
+    assert "ONLY [Web: domain, date]" in build_rag_prompt("Q?", [{"domain": "who.int", "source": "web_ddgs", "text": "Body"}])
+    assert "Do NOT fabricate" in build_rag_prompt("Q?", [])
+    both_prompt = build_rag_prompt(
+        "Q?",
+        [{"title": "L", "text": "Local"}, {"domain": "reuters.com", "source": "web_ddgs", "text": "Web"}],
+    )
+    assert "[Local #i] or [Web: domain, date]" in both_prompt
+
+    # Hallucinated citation detector
+    assert detect_hallucinated_citation("Answer [Web: nytimes.com, 2016].", web_called=False, local_evidence_count=2) is True
+    assert detect_hallucinated_citation("Answer [Local #1].", web_called=False, local_evidence_count=0) is True
+    assert detect_hallucinated_citation("Answer [Local #3].", web_called=False, local_evidence_count=2) is True
+    assert detect_hallucinated_citation("Answer [Local #1].", web_called=False, local_evidence_count=2) is False
+
+    # Holm-Bonferroni monotonicity & bounds
+    adj = holm_bonferroni([0.01, 0.04, 0.20])
+    assert adj[0] == 0.03 and adj[1] == 0.08 and adj[2] == 0.20
+
+    # valid_refusal_conflict_pct + low_cred_drop_rate_pct
+    summ = summarize_records([
+        {"em": 0.0, "f1": 0.0, "abstained": True, "abstain_reason": "irreconcilable_conflict", "is_answerable": False},
+        {"em": 0.0, "f1": 0.0, "abstained": True, "abstain_reason": "insufficient_evidence", "is_answerable": False},
+        {"em": 1.0, "f1": 1.0, "abstained": False, "is_answerable": True, "expected_low_cred_dropped": 1, "low_cred_dropped": 1},
+    ])
+    assert round(summ["valid_refusal_pct"], 2) == 66.67
+    assert summ["valid_refusal_conflict_pct"] == 50.0
+    assert summ["low_cred_drop_rate_pct"] == 100.0
+
+    # AURC & plot generation for outcome/ablation/risk-coverage
+    rc = compute_aurc([
+        {"er": 0.9, "H_ev": 0.0, "utility": 1.0, "abstained": False, "is_answerable": True},
+        {"er": 0.2, "H_ev": 0.5, "utility": 0.0, "abstained": False, "is_answerable": True},
+    ])
+    assert 0.0 <= rc["aurc"] <= 1.0 and len(rc["coverages"]) == 2
+
+    nested_summary = tmp_path / "eval_nested.json"
+    nested_summary.write_text(
+        json.dumps({
+            "poison_web": {
+                "metrics": {"certagate_rag": {k: {"mean": v, "std": 0.0} for k, v in summ.items()}},
+                "risk_coverage": rc,
+            },
+            "ablations": {
+                "temporal_override": {
+                    "metrics": {
+                        "full_certagate": {"f1": {"mean": 40.0, "std": 2.0}, "temporal_eviction_acc_pct": {"mean": 80.0, "std": 3.0}},
+                        "wo_web_filter": {"f1": {"mean": 25.0, "std": 1.5}, "temporal_eviction_acc_pct": {"mean": 0.0, "std": 0.0}},
+                    }
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    out_figs = tmp_path / "figs_nested"
+    generate_plots(str(nested_summary), str(out_figs))
+    assert (out_figs / "fig_outcome_poison_web.png").exists()
+    assert (out_figs / "fig_ablation_temporal_override.png").exists()
+    assert (out_figs / "fig_risk_coverage.png").exists()
+
+
+def test_resolve_output_paths_and_rescore_group_parity(tmp_path: Path):
+    from experiments.rescore_jsonl import _rescore_group
+
+    s0, t0, r0, sy0 = _resolve_output_paths(tmp_path, None, None)
+    assert (s0, t0, r0, sy0) == (tmp_path / "eval_summary.json", tmp_path / "eval_table.csv", "", "")
+
+    s1, t1, r1, sy1 = _resolve_output_paths(tmp_path, "low", None)
+    assert (s1, t1, r1, sy1) == (
+        tmp_path / "eval_summary_risklow.json",
+        tmp_path / "eval_table_risklow.csv",
+        "_risklow",
+        "",
+    )
+
+    s2, t2, r2, sy2 = _resolve_output_paths(tmp_path, None, ["certagate_rag"])
+    assert (s2, t2, r2, sy2) == (
+        tmp_path / "eval_summary_sys_certagate_rag.json",
+        tmp_path / "eval_table_sys_certagate_rag.csv",
+        "",
+        "_sys_certagate_rag",
+    )
+    assert _resolve_output_paths(tmp_path, None, ["certagate_rag", "certagate_rag"]) == (s2, t2, r2, sy2)
+
+    p_a = _resolve_output_paths(tmp_path, "high", ["bm25_rag", "certagate_rag"])
+    p_b = _resolve_output_paths(tmp_path, "high", ["certagate_rag", "bm25_rag"])
+    assert p_a == p_b
+    assert p_a[2] == "_riskhigh"
+    assert p_a[3].startswith("_sys_") and len(p_a[3]) == len("_sys_") + 6
+    assert p_a[0] == tmp_path / f"eval_summary_riskhigh{p_a[3]}.json"
+    assert p_a[1] == tmp_path / f"eval_table_riskhigh{p_a[3]}.csv"
+
+    rescored = _rescore_group(
+        "hotpotqa",
+        [
+            {
+                "answer": "Brazil [Web: britannica.com, 2026-02-01].",
+                "abstained": False,
+                "is_answerable": True,
+                "reference_answer": "Brazil",
+                "web_called": True,
+                "local_evidence_count": 1,
+            },
+            {
+                "answer": "It is not true that Rome is the capital.",
+                "abstained": False,
+                "is_answerable": True,
+                "reference_answer": "Rome",
+                "web_called": False,
+                "local_evidence_count": 0,
+            },
+            {
+                "answer": "",
+                "abstained": True,
+                "abstain_reason": "irreconcilable_conflict",
+                "is_answerable": False,
+            },
+            {
+                "answer": "Answer [Local #1].",
+                "abstained": False,
+                "is_answerable": True,
+                "reference_answer": "",
+                "em": 0.0,
+                "f1": 0.75,
+                "web_called": False,
+                "local_evidence_count": 1,
+            },
+        ],
+    )
+    assert rescored["n"] == 4.0
+    assert rescored["cg_pct"] == 50.0
+    assert rescored["corr_pct"] == 50.0
+    assert rescored["vref_any"] == 100.0
+    assert rescored["vref_conf"] == 100.0
+    assert rescored["hcite_pct"] == 0.0
+    assert {"evict_pct", "stale_pct", "pblk_pct", "parsed_pct"}.issubset(rescored.keys())

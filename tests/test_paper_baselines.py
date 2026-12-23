@@ -64,11 +64,11 @@ def test_d2r_diagnosis_ok_and_ie_and_ug():
     assert out_ok["web_called"] is False
 
     # UG path (eq ok, er low on first draft, repaired on 2nd draft)
-    ug_calls = {"n": 0}
+    ug_prompts = []
 
     def _ug_gen(prompt: str) -> str:
-        ug_calls["n"] += 1
-        if ug_calls["n"] == 1:
+        ug_prompts.append(prompt)
+        if len(ug_prompts) == 1:
             return "Jupiter has many moons."
         return "The Mars rover landed safely."
 
@@ -77,6 +77,10 @@ def test_d2r_diagnosis_ok_and_ie_and_ug():
     assert out_ug["diagnosis"] == "UG"
     assert out_ug["repair_attempted"] is True
     assert out_ug["er"] == 1.0
+    assert len(ug_prompts) == 2
+    assert "Previous draft contained unsupported claims" in ug_prompts[1]
+    assert ug_prompts[1].endswith("\n\nAnswer:")
+    assert "\n\nAnswer:\n\nPrevious draft" not in ug_prompts[1]
 
     # IE path (eq < 0.55) -> local rewrite repair
     d2r_ie = D2RStyleBaseline(retriever=ret, nli_scorer=nli, generator=gen_ok)
@@ -106,7 +110,8 @@ def test_conflict_local_baseline_detects_contradiction():
     assert out["c_loc"] > 0.70
     assert out["web_called"] is False
     assert out["web_attempted"] is False
-    assert "Reconciled Answer:" in seen_prompts[0]
+    assert "Note: Passages #" in seen_prompts[0]
+    assert seen_prompts[0].endswith("\n\nAnswer:")
 
 
 def test_d2r_temporal_short_answer_and_conflict_none_title_safety():

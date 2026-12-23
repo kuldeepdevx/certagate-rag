@@ -32,7 +32,7 @@ class DualSufficiencyGate:
     def __init__(
         self,
         nli_scorer: SharedNLIScorer,
-        coverage_threshold: float = 0.55,
+        coverage_threshold: float = 0.45,
         local_conflict_threshold: float = 0.70,
         temporal_cues: Optional[Sequence[str]] = None,
         relevance_fn: Optional[Callable[[str, List[str]], List[float]]] = None,

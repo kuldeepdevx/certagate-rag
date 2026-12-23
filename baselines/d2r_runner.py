@@ -147,11 +147,16 @@ class D2RStyleBaseline:
                 # Unfaithful Generation (UG) -> constrained local regeneration
                 diagnosis = "UG"
                 repair_attempted = True
-                fix_prompt = (
-                    f"{build_rag_prompt(query, evidence)}\n\n"
+                base_prompt = build_rag_prompt(query, evidence)
+                repair_note = (
                     f"Previous draft contained unsupported claims ({answer}). "
                     "Regenerate strictly from the evidence passages above:"
                 )
+                if base_prompt.endswith("\n\nAnswer:"):
+                    prefix = base_prompt[: -len("\n\nAnswer:")]
+                    fix_prompt = f"{prefix}\n\n{repair_note}\n\nAnswer:"
+                else:
+                    fix_prompt = f"{base_prompt}\n\n{repair_note}\n\nAnswer:"
                 answer = _gen(fix_prompt)
                 er = self._compute_er(query, answer, evidence)
 

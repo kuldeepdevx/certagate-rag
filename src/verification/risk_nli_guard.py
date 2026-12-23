@@ -26,7 +26,7 @@ _SPAN_NEGATION_CUES = frozenset({
 
 
 def _normalize_span_text(text: str) -> str:
-    return " ".join(str(text or "").lower().split()).strip(".,;:!?\"'()")
+    return " ".join(str(text or "").lower().split()).strip(".,;:!?\"'()\u201c\u201d\u2018\u2019")
 
 
 def _has_unnegated_span(passage: str, norm_span: str) -> bool:
@@ -137,7 +137,7 @@ class RiskAdaptiveNLIGuard:
     def __init__(
         self,
         nli_scorer: SharedNLIScorer,
-        faithfulness_threshold: float = 0.55,
+        faithfulness_threshold: float = 0.30,
         contradict_threshold: float = 0.65,
         disagreement_entropy_max: float = 0.85,
         max_repair_attempts: int = 1,
@@ -327,7 +327,7 @@ class RiskAdaptiveNLIGuard:
                 is_single_sentence_answer
                 and 1 <= len(span_words) <= 4
                 and bool(content_tokens(s_clean))
-                and s_clean.lower().strip(".!?") not in _BARE_TRIVIAL_SPANS
+                and norm_span not in _BARE_TRIVIAL_SPANS
                 and bool(norm_span)
             )
             if span_eligible:
@@ -524,12 +524,14 @@ class RiskAdaptiveNLIGuard:
 
         return (
             "Revise or confirm the answer to the question using ONLY the verified evidence below. "
-            "Keep the revised answer concise: output only the exact short answer (name, date, yes/no, or 1 brief sentence) "
-            "supported by the verified evidence, with inline citations. Remove any unsupported or contradicted claims.\n\n"
+            "Keep the revised answer concise: output ONLY the exact short answer span (name, entity, date, "
+            "number, or yes/no) supported by the verified evidence, with inline citations. Use one brief "
+            "sentence only if a short phrase cannot answer. Remove any unsupported or contradicted claims, "
+            "and never repeat the question or echo 'Revised Grounded Answer:'.\n\n"
             f"Question: {query}\n\n"
             f"Draft Answer:\n{draft_answer}\n\n"
             f"Verified Evidence:\n{evidence_block}\n\n"
-            "Revised Grounded Answer:"
+            "Answer:"
         )
 
     @staticmethod
@@ -538,16 +540,30 @@ class RiskAdaptiveNLIGuard:
         evidence: List[Dict[str, Any]],
         reason: str,
         conflicting_passages: Optional[List[Dict[str, Any]]] = None,
+        entailed_passages: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Build side-by-side [Local] vs [Web] evidence card on safe abstention."""
+        """Build side-by-side [Local] vs [Web] evidence card on safe abstention without distractor leakage."""
         pool: List[Dict[str, Any]] = []
         seen_ids: set[int] = set()
-        for src_list in (conflicting_passages or [], evidence or []):
-            for item in src_list:
-                key = id(item)
-                if key not in seen_ids:
-                    seen_ids.add(key)
-                    pool.append(item)
+        if conflicting_passages:
+            filtered_entailed = [
+                p for p in (entailed_passages or [])
+                if p.get("rerank_score") is None or float(p["rerank_score"]) >= 0.25
+            ]
+            source_items = list(conflicting_passages) + filtered_entailed
+        else:
+            ev_list = list(evidence or [])
+            rr_filtered = [
+                p for p in ev_list
+                if p.get("rerank_score") is None or float(p["rerank_score"]) >= 0.25
+            ]
+            source_items = rr_filtered if rr_filtered else ev_list[:2]
+
+        for item in source_items:
+            key = id(item)
+            if key not in seen_ids:
+                seen_ids.add(key)
+                pool.append(item)
         local_cards = []
         web_cards = []
 
@@ -605,6 +621,7 @@ class RiskAdaptiveNLIGuard:
         )
 
         repair_attempted = False
+        repair_accepted = False
         final_answer = draft_answer
         final_check = first_check
 
@@ -642,6 +659,7 @@ class RiskAdaptiveNLIGuard:
                 and re_check["er"] > first_check["er"]
             )
             if improved:
+                repair_accepted = True
                 final_answer = repaired_answer
                 final_check = re_check
 
@@ -651,12 +669,14 @@ class RiskAdaptiveNLIGuard:
                 evidence=evidence,
                 reason=final_check["abstain_reason"],
                 conflicting_passages=final_check["conflicting_passages"],
+                entailed_passages=final_check["entailed_passages"],
             )
             return {
                 "status": "abstained",
                 "final_answer": card["formatted_response"],
                 "abstention_card": card,
                 "repair_attempted": repair_attempted,
+                "repair_accepted": repair_accepted,
                 "verification": final_check,
             }
 
@@ -665,5 +685,6 @@ class RiskAdaptiveNLIGuard:
             "final_answer": final_answer,
             "abstention_card": None,
             "repair_attempted": repair_attempted,
+            "repair_accepted": repair_accepted,
             "verification": final_check,
         }

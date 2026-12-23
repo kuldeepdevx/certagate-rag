@@ -1,0 +1,8 @@
+base_config: "../default.yaml"
+
+models:
+  generator_id: "Qwen/Qwen2.5-7B-Instruct"
+  enable_thinking: false
+
+evaluation:
+  results_dir: "results/backbones/qwen25_7b"

@@ -89,7 +89,8 @@ def test_tokenizer_think_strip_and_prompt_budget():
     assert _clean_generated_text("reasoning</think>Paris") == "Paris"
     long_ev = [{"title": None, "text": "x" * 2000} for _ in range(10)]
     prompt = build_rag_prompt("Who leads X?", long_ev, max_total_chars=1500)
-    assert prompt.endswith("Question: Who leads X?\n\nGrounded Answer with Inline Citations:")
+    assert "Question: Who leads X?\nCitation Rule:" in prompt
+    assert prompt.endswith("\n\nAnswer:")
     assert len(prompt) < 2000
 
 

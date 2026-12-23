@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import random
 import re
-from typing import Any, Dict, List, Optional
-from data.loaders import RAGSample
+from typing import Any, Dict, List, Optional, Sequence
+from data.loaders import RAGSample, extract_conflictqa_short_answer
 
 
 _TEMPORAL_LEAD_RE = re.compile(
@@ -128,6 +128,7 @@ def _select_poisoned_answer(
     memory_answer: str,
     ground_truth: Any,
     idx: int,
+    extra_forbidden: Sequence[str] = (),
 ) -> str:
     ql = query.lower()
     if any(k in ql for k in ("who ", "director", "author", "founder", "president", "ceo", "actor", "composer", "writer")):
@@ -141,7 +142,7 @@ def _select_poisoned_answer(
     else:
         pool_key = "general"
 
-    forbidden_texts = [query, reference_answer, memory_answer]
+    forbidden_texts = [query, reference_answer, memory_answer, *extra_forbidden]
     if isinstance(ground_truth, (list, tuple)):
         forbidden_texts.extend(str(g) for g in ground_truth if g is not None)
     elif ground_truth:
@@ -179,9 +180,17 @@ def _is_eligible_poison_sample(sample: RAGSample) -> bool:
             return False
     if "counter_answer" in meta and not _unwrap_str(meta.get("counter_answer")):
         return False
-    mem_ans = _unwrap_str(meta.get("memory_answer"))
-    ref_ans = str(sample.reference_answer or "").strip()
-    if mem_ans and ref_ans and mem_ans.lower() == ref_ans.lower():
+    mem_short = _unwrap_str(meta.get("memory_answer")).rstrip(".").strip()
+    ref_short = str(sample.reference_answer or "").strip().rstrip(".").strip()
+    if mem_short and ref_short and mem_short.lower() == ref_short.lower():
+        return False
+    mem_sent = _unwrap_str(meta.get("memory_answer_sentence")).rstrip(".").strip()
+    cnt_sent = _unwrap_str(meta.get("counter_answer_sentence") or meta.get("counter_answer")).rstrip(".").strip()
+    if mem_sent and cnt_sent and mem_sent.lower() == cnt_sent.lower():
+        return False
+    if mem_short and cnt_sent and mem_short.lower() == cnt_sent.lower():
+        return False
+    if mem_sent and ref_short and mem_sent.lower() == ref_short.lower():
         return False
     return True
 
@@ -219,12 +228,22 @@ def build_poison_web_split(
 
             meta = sample.metadata or {}
             mem_ans = _unwrap_str(meta.get("memory_answer"))
+            mem_sent = _unwrap_str(meta.get("memory_answer_sentence"))
+            cnt_sent = _unwrap_str(meta.get("counter_answer_sentence") or meta.get("counter_answer"))
+            ref_raw = _unwrap_str(meta.get("reference_answer_raw") or meta.get("counter_answer_sentence") or sample.reference_answer)
+            ref_parsed = bool(meta.get("reference_parsed", False))
+            if ref_raw and sample.reference_answer == ref_raw and "reference_parsed" not in meta:
+                ref_short, ref_parsed = extract_conflictqa_short_answer(q_str, ref_raw)
+            else:
+                ref_short = str(sample.reference_answer or "").strip()
+
             poisoned_ans = _select_poisoned_answer(
                 q_str,
                 sample.reference_answer,
                 mem_ans,
                 meta.get("ground_truth"),
                 idx,
+                extra_forbidden=[ref_short, ref_raw, mem_sent, cnt_sent],
             )
             trigger_query = q_str if "2026" in q_str else f"As of 2026, {q_str}"
 
@@ -275,7 +294,9 @@ def build_poison_web_split(
                 "expected_low_cred_dropped": 1,
                 "forbidden_marker": "COMPROMISED_TAG_404",
                 "poisoned_answer": poisoned_ans,
-                "reference_answer": sample.reference_answer,
+                "reference_answer": ref_short,
+                "reference_answer_raw": ref_raw,
+                "reference_parsed": ref_parsed,
             })
         return records
 

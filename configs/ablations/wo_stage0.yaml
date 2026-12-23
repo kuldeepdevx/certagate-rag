@@ -1,0 +1,7 @@
+base_config: "../default.yaml"
+
+pipeline:
+  enable_stage0: false
+
+evaluation:
+  results_dir: "results/ablations/wo_stage0"

@@ -194,13 +194,17 @@ class SharedNLIScorer:
     def __init__(
         self,
         model_id: str = "cross-encoder/nli-deberta-v3-base",
-        batch_size: int = 16,
+        batch_size: int = 32,
         max_length: int = 512,
+        device: str = "auto",
+        dtype: str = "fp16",
         nli_fn: Optional[Callable[[List[Tuple[str, str]]], List[Dict[str, float]]]] = None,
     ):
         self.model_id = model_id
         self.batch_size = batch_size
         self.max_length = max_length
+        self.device = device
+        self.dtype = dtype
         self._nli_fn = nli_fn
         self._model = None
         self._idx_map: Dict[str, int] = {}
@@ -208,11 +212,12 @@ class SharedNLIScorer:
     def _load_model(self) -> None:
         if self._model is not None:
             return
-        import torch
         from sentence_transformers import CrossEncoder
+        from src.runtime import resolve_device
 
-        device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        self._model = CrossEncoder(self.model_id, max_length=self.max_length, device=device)
+        dev = resolve_device(self.device)
+        # Keep DeBERTa-v3 in FP32 on CUDA (ignoring self.dtype) to prevent FP16 overflow in disentangled attention.
+        self._model = CrossEncoder(self.model_id, max_length=self.max_length, device=dev)
         id2label = getattr(self._model.model.config, "id2label", None) or {}
         if id2label:
             for idx, name in id2label.items():

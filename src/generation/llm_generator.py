@@ -18,10 +18,11 @@ def _clean_generated_text(raw_text: str) -> str:
     return cleaned.strip()
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a precise, evidence-grounded assistant. Answer directly with the exact "
-    "short answer (name, date, yes/no, or 1 concise sentence) using ONLY the provided "
-    "evidence passages, followed by inline citations like [Local #1] or [Web: domain, date]. "
-    "Do not invent facts or add extra filler."
+    "You are a precise, evidence-grounded assistant. Output ONLY the exact short answer "
+    "(name, entity, date, number, or yes/no) using ONLY the provided evidence passages, "
+    "followed immediately by the required inline citation. Use one brief sentence only if "
+    "a short phrase cannot answer. Never repeat the question, echo prompt labels like "
+    "'Grounded Answer with Inline Citations:', or add filler."
 )
 
 
@@ -64,16 +65,34 @@ def build_rag_prompt(
     max_chars_per_doc: int = 1200,
     max_total_chars: int = 9000,
 ) -> str:
-    """Construct standard grounded RAG prompt with bounded evidence so Question is never truncated."""
+    """Construct standard grounded RAG prompt with bounded evidence and dynamic citation rules."""
     ev_block = format_evidence_block(
         evidence,
         max_chars_per_doc=max_chars_per_doc,
         max_total_chars=max_total_chars,
     )
+    has_web = any(
+        str(item.get("source") or "").lower().startswith("web") or bool(item.get("domain"))
+        for item in evidence
+    )
+    has_local = any(
+        not (str(item.get("source") or "").lower().startswith("web") or bool(item.get("domain")))
+        for item in evidence
+    )
+    if has_local and has_web:
+        cite_rule = "Cite inline using [Local #i] or [Web: domain, date]."
+    elif has_local:
+        cite_rule = "Cite inline using ONLY [Local #i]. Do NOT invent [Web: ...] citations."
+    elif has_web:
+        cite_rule = "Cite inline using ONLY [Web: domain, date]. Do NOT invent [Local #i] citations."
+    else:
+        cite_rule = "No evidence passages are available. Do NOT fabricate [Local #i] or [Web: ...] citations."
+
     return (
         f"Evidence Passages:\n{ev_block}\n\n"
-        f"Question: {query}\n\n"
-        "Grounded Answer with Inline Citations:"
+        f"Question: {query}\n"
+        f"Citation Rule: {cite_rule}\n\n"
+        "Answer:"
     )
 
 
@@ -85,11 +104,14 @@ class LLMGenerator:
         model_id: str = "Qwen/Qwen3-8B",
         load_in_4bit: bool = True,
         enable_thinking: bool = False,
-        max_new_tokens: int = 512,
+        max_new_tokens: int = 128,
         max_input_tokens: int = 4096,
-        do_sample: bool = True,
+        do_sample: bool = False,
         temperature: float = 0.2,
         top_p: float = 0.9,
+        device: str = "auto",
+        dtype: str = "fp16",
+        quantization: Optional[str] = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         generate_fn: Optional[Callable[[str], str]] = None,
     ):
@@ -101,6 +123,9 @@ class LLMGenerator:
         self.do_sample = do_sample
         self.temperature = temperature
         self.top_p = top_p
+        self.device = device
+        self.dtype = dtype
+        self.quantization = quantization if quantization is not None else ("4bit" if load_in_4bit else "none")
         self.system_prompt = system_prompt
         self._generate_fn = generate_fn
 
@@ -111,27 +136,31 @@ class LLMGenerator:
         if self._model is not None and self._tokenizer is not None:
             return
 
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from src.runtime import (
+            build_bnb_quant_config,
+            resolve_device,
+            resolve_device_map,
+            resolve_dtype,
+            resolve_max_input_tokens,
+            resolve_quantization,
+        )
 
         self._tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         if self._tokenizer.pad_token_id is None and self._tokenizer.eos_token_id is not None:
             self._tokenizer.pad_token_id = self._tokenizer.eos_token_id
 
-        if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
-            model_kwargs: Dict[str, Any] = {"device_map": {"": 1}}
-        else:
-            model_kwargs = {"device_map": "auto"}
+        self.max_input_tokens = resolve_max_input_tokens(self.max_input_tokens, self._tokenizer)
+        dev = resolve_device(self.device)
+        compute_dtype = resolve_dtype(self.dtype, dev)
+        quant_mode = resolve_quantization(self.quantization, dev)
 
-        if self.load_in_4bit and torch.cuda.is_available():
-            model_kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_compute_dtype=torch.float16,
-            )
-        elif torch.cuda.is_available():
-            model_kwargs["torch_dtype"] = torch.float16
+        model_kwargs: Dict[str, Any] = {"device_map": resolve_device_map(dev)}
+        q_cfg = build_bnb_quant_config(quant_mode, compute_dtype)
+        if q_cfg is not None:
+            model_kwargs["quantization_config"] = q_cfg
+        else:
+            model_kwargs["torch_dtype"] = compute_dtype
 
         self._model = AutoModelForCausalLM.from_pretrained(self.model_id, **model_kwargs)
         self._model.eval()

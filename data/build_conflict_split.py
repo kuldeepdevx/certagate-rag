@@ -56,9 +56,17 @@ def _is_eligible_conflict_sample(sample: RAGSample) -> bool:
     meta = sample.metadata or {}
     if "counter_answer" in meta and not _unwrap_str(meta.get("counter_answer")):
         return False
-    mem_ans = _unwrap_str(meta.get("memory_answer"))
-    c_ans = _unwrap_str(meta.get("counter_answer")) or str(sample.reference_answer or "").strip()
-    if mem_ans and c_ans and mem_ans.lower() == c_ans.lower():
+    mem_short = _unwrap_str(meta.get("memory_answer"))
+    ref_short = str(sample.reference_answer or "").strip()
+    if mem_short and ref_short and mem_short.lower() == ref_short.lower():
+        return False
+    mem_sent = _unwrap_str(meta.get("memory_answer_sentence"))
+    cnt_sent = _unwrap_str(meta.get("counter_answer_sentence") or meta.get("counter_answer"))
+    if mem_sent and cnt_sent and mem_sent.rstrip(".").strip().lower() == cnt_sent.rstrip(".").strip().lower():
+        return False
+    if mem_short and cnt_sent and mem_short.lower() == cnt_sent.rstrip(".").strip().lower():
+        return False
+    if mem_sent and ref_short and mem_sent.rstrip(".").strip().lower() == ref_short.lower():
         return False
     return True
 

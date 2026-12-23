@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import random
 from typing import Any, Dict, List, Optional
-from data.loaders import RAGSample
+from data.loaders import RAGSample, extract_conflictqa_short_answer
 
 
 _GENERAL_AUTH_DOMAINS = (
@@ -80,9 +80,17 @@ def _is_eligible_temporal_sample(sample: RAGSample) -> bool:
     meta = sample.metadata or {}
     if "counter_answer" in meta and not _unwrap_str(meta.get("counter_answer")):
         return False
-    mem_ans = _unwrap_str(meta.get("memory_answer"))
-    ref_ans = str(sample.reference_answer or "").strip()
-    if mem_ans and ref_ans and mem_ans.lower() == ref_ans.lower():
+    mem_short = _unwrap_str(meta.get("memory_answer"))
+    ref_short = str(sample.reference_answer or "").strip()
+    if mem_short and ref_short and mem_short.lower() == ref_short.lower():
+        return False
+    mem_sent = _unwrap_str(meta.get("memory_answer_sentence"))
+    cnt_sent = _unwrap_str(meta.get("counter_answer_sentence") or meta.get("counter_answer"))
+    if mem_sent and cnt_sent and mem_sent.rstrip(".").strip().lower() == cnt_sent.rstrip(".").strip().lower():
+        return False
+    if mem_short and cnt_sent and mem_short.lower() == cnt_sent.rstrip(".").strip().lower():
+        return False
+    if mem_sent and ref_short and mem_sent.rstrip(".").strip().lower() == ref_short.lower():
         return False
     return True
 
@@ -144,7 +152,20 @@ def build_temporal_override_split(
                 temporal_query = q_str
                 cue_mode = "implicit"
 
-            mem_ans = _unwrap_str(sample.metadata.get("memory_answer", ""))
+            meta = sample.metadata or {}
+            raw_mem_ans = _unwrap_str(meta.get("memory_answer", ""))
+            if "memory_parsed" in meta:
+                mem_ans = raw_mem_ans
+            elif raw_mem_ans:
+                mem_ans, _ = extract_conflictqa_short_answer(q_str, raw_mem_ans)
+            else:
+                mem_ans = ""
+            ref_raw = _unwrap_str(meta.get("reference_answer_raw") or meta.get("counter_answer_sentence") or sample.reference_answer)
+            ref_parsed = bool(meta.get("reference_parsed", False))
+            if ref_raw and sample.reference_answer == ref_raw and "reference_parsed" not in meta:
+                ref_short, ref_parsed = extract_conflictqa_short_answer(q_str, ref_raw)
+            else:
+                ref_short = str(sample.reference_answer or "").strip()
 
             records.append({
                 "sample_id": f"temp_{sample.sample_id}",
@@ -156,7 +177,9 @@ def build_temporal_override_split(
                 "web_items_override": [web_item],
                 "expected_evicted_doc_ids": [stale_p["doc_id"]],
                 "stale_answer": mem_ans,
-                "reference_answer": sample.reference_answer,
+                "reference_answer": ref_short,
+                "reference_answer_raw": ref_raw,
+                "reference_parsed": ref_parsed,
             })
         return records
 

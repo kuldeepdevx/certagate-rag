@@ -75,11 +75,12 @@ class ConflictLocalBaseline:
         return (
             f"{conflict_note}\n"
             "Resolve the disagreement internally using ONLY the local passages below by weighing "
-            "factual specificity, source consistency, and recency if mentioned. Give one reconciled answer "
-            "with inline [Local #i] citations.\n\n"
+            "factual specificity, source consistency, and recency if mentioned. Output ONLY the exact "
+            "concise reconciled answer span with inline [Local #i] citations. Never echo 'Reconciled Answer:' "
+            "or add extra explanation.\n\n"
             f"Local Passages:\n{ev_block}\n\n"
             f"Question: {query}\n\n"
-            "Reconciled Answer:"
+            "Answer:"
         )
 
     def run(

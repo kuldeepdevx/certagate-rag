@@ -1,0 +1,7 @@
+base_config: "../default.yaml"
+
+pipeline:
+  enable_verification: false
+
+evaluation:
+  results_dir: "results/ablations/wo_nli_guard"

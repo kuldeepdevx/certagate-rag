@@ -20,13 +20,19 @@ class WebSearchCache:
         ttl_sec: float = 7 * 86400.0,
     ):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.max_results = max_results
         self.ttl_sec = ttl_sec
-        self._init_db()
+        self._db_ready = False
 
     def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         return sqlite3.connect(self.db_path)
+
+    def _ensure_db(self) -> None:
+        if self._db_ready:
+            return
+        self._init_db()
+        self._db_ready = True
 
     def _init_db(self) -> None:
         with closing(self._connect()) as conn:
@@ -53,6 +59,7 @@ class WebSearchCache:
         key = self._cache_key(query, fetch_full_text=fetch_full_text)
         if not key:
             return None
+        self._ensure_db()
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT results_json, created_at FROM search_cache WHERE query = ?",
@@ -79,6 +86,7 @@ class WebSearchCache:
     ) -> None:
         if not results or not query.strip():
             return
+        self._ensure_db()
         key = self._cache_key(query, fetch_full_text=fetch_full_text)
         with closing(self._connect()) as conn:
             with conn:

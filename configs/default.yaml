@@ -3,6 +3,25 @@
   seed: 42
   seeds: [42, 123, 456]
 
+runtime:
+  device: "auto"           # auto | cuda | mps | cpu
+  dtype: "fp16"            # pinned for IEEE reproducibility (auto | bf16 | fp16 | fp32)
+  quantization: "4bit"     # pinned for IEEE reproducibility (auto | 4bit | 8bit | none)
+  max_input_tokens: 4096
+  embed_batch_size: 256
+  rerank_batch_size: 64
+
+temporal:
+  reference_year: 2026     # pinned for IEEE reproducibility (null -> current UTC year)
+  stale_cutoff_years_ago: 4
+
+pipeline:
+  enable_stage0: true
+  enable_gate: true
+  enable_web_filter: true
+  enable_verification: true
+  gate_disabled_trigger_web: false
+
 models:
   generator_id: "Qwen/Qwen3-8B"
   load_in_4bit: true
@@ -18,8 +37,6 @@ models:
   nli_batch_size: 32
 
 retrieval:
-  chunk_size: 256
-  chunk_overlap: 32
   top_n_candidates: 20
   top_k: 5
   rerank_margin_threshold: 0.08
@@ -51,6 +68,40 @@ web_filter:
     authority: 0.50
     date_presence: 0.25
     text_density: 0.25
+  domains:
+    high_auth_suffixes: [".gov", ".edu", ".gov.uk", ".gov.in", ".ac.uk", ".ac.in"]
+    high_auth_domains:
+      - "who.int"
+      - "nih.gov"
+      - "ncbi.nlm.nih.gov"
+      - "pubmed.ncbi.nlm.nih.gov"
+      - "arxiv.org"
+      - "ieee.org"
+      - "acm.org"
+      - "nature.com"
+      - "science.org"
+      - "sec.gov"
+    med_high_domains:
+      - "en.wikipedia.org"
+      - "wikipedia.org"
+      - "reuters.com"
+      - "apnews.com"
+      - "bbc.com"
+      - "bbc.co.uk"
+      - "britannica.com"
+    low_auth_hints:
+      - "blogspot."
+      - "wordpress.com"
+      - "quora.com"
+      - "reddit.com"
+      - "medium.com"
+      - "tumblr.com"
+      - "substack.com"
+      - ".xyz"
+      - "rumor"
+      - "-blog."
+      - "gossip"
+      - "tabloid"
 
 verification:
   faithfulness_threshold: 0.30
@@ -59,7 +110,6 @@ verification:
   max_repair_attempts: 1
 
 evaluation:
-  val_calibration_samples: 100
   checkpoint_every: 50
   bootstrap_samples: 1000
   results_dir: "results"

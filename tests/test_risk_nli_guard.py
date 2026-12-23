@@ -355,8 +355,8 @@ def test_short_span_verbatim_grounding_and_negation_ragtruth_guards():
     assert conflict_span["disagreement_entropy"] >= 0.85
     assert conflict_span["abstain_reason"] == "irreconcilable_conflict"
 
-    # 2. Bare trivial spans ("Yes"/"No"/"True"/"False"/"None"/"Unknown") must NOT trigger verbatim span grounding
-    for trivial in ("Yes.", "No.", "True.", "False.", "None.", "Unknown."):
+    # 2. Bare and quoted trivial spans must NOT trigger verbatim span grounding
+    for trivial in ("Yes.", "No.", "True.", "False.", "None.", "Unknown.", '"Yes"', "(No)", "'True'"):
         bare = guard.verify(
             query="Did Acme expand?",
             answer=trivial,
@@ -390,3 +390,55 @@ def test_short_span_verbatim_grounding_and_negation_ragtruth_guards():
     )
     assert multi["er"] == 0.0
     assert multi["should_abstain"] is True
+
+
+def test_abstention_card_filters_unrelated_distractors_and_repair_accepted():
+    guard = RiskAdaptiveNLIGuard(SharedNLIScorer(nli_fn=_mock_nli_fn), faithfulness_threshold=0.30)
+    conflict_a = {"title": "Doc A", "text": "Claim A text.", "rerank_score": 0.90}
+    conflict_b = {"title": "Doc B", "text": "Claim B text.", "rerank_score": 0.88, "domain": "reuters.com", "source": "web_ddgs", "timestamp": "2026-01-15"}
+    distractor = {"title": "Noise", "text": "Unrelated distractor entry.", "rerank_score": 0.01}
+
+    card = guard.build_abstention_card(
+        query="Q?",
+        evidence=[conflict_a, conflict_b, distractor],
+        reason="irreconcilable_conflict",
+        conflicting_passages=[conflict_a, conflict_b],
+    )
+    assert len(card["local_evidence"]) == 1
+    assert len(card["web_evidence"]) == 1
+    assert "Unrelated distractor entry" not in card["formatted_response"]
+
+    card_fb = guard.build_abstention_card(
+        query="Q?",
+        evidence=[conflict_a, distractor],
+        reason="insufficient_evidence",
+        conflicting_passages=[],
+    )
+    assert len(card_fb["local_evidence"]) == 1
+    assert "Unrelated distractor entry" not in card_fb["formatted_response"]
+
+    # Claim-level conflict: conflicting_passages holds web opponent while local supporter sits in entailed_passages
+    card_claim = guard.build_abstention_card(
+        query="Q?",
+        evidence=[conflict_a, conflict_b, distractor],
+        reason="irreconcilable_conflict",
+        conflicting_passages=[conflict_b],
+        entailed_passages=[conflict_a, distractor],
+    )
+    assert len(card_claim["local_evidence"]) == 1
+    assert len(card_claim["web_evidence"]) == 1
+    assert "Claim A text." in card_claim["formatted_response"]
+    assert "Claim B text." in card_claim["formatted_response"]
+    assert "Unrelated distractor entry" not in card_claim["formatted_response"]
+
+    # Confirm repair_accepted flag distinguishes accepted vs rejected repair
+    evidence = [{"title": "Drug Guide", "text": "Metformin lowers blood glucose safely."}]
+    ok_rep = guard.guard_and_repair(
+        query="What does Metformin do?",
+        draft_answer="Metformin lowers blood glucose safely. It also cures all viral infections.",
+        evidence=evidence,
+        generate_fn=lambda _: "Metformin lowers blood glucose safely [Local #1].",
+        risk_level="high",
+    )
+    assert ok_rep["repair_attempted"] is True
+    assert ok_rep["repair_accepted"] is True

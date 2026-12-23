@@ -44,6 +44,9 @@ class AdaptiveHybridRetriever:
         alpha_slope: float = 2.0,
         alpha_bias: float = -0.5,
         embed_batch_size: int = 256,
+        rerank_batch_size: int = 64,
+        device: str = "auto",
+        dtype: str = "fp16",
         embed_fn: Optional[Callable[[List[str]], np.ndarray]] = None,
         rerank_fn: Optional[Callable[[str, List[str]], List[float]]] = None,
     ):
@@ -54,6 +57,9 @@ class AdaptiveHybridRetriever:
         self.alpha_slope = alpha_slope
         self.alpha_bias = alpha_bias
         self.embed_batch_size = embed_batch_size
+        self.rerank_batch_size = rerank_batch_size
+        self.device = device
+        self.dtype = dtype
 
         self._embed_fn = embed_fn
         self._rerank_fn = rerank_fn
@@ -74,11 +80,15 @@ class AdaptiveHybridRetriever:
             if self._embedder is None:
                 import torch
                 from sentence_transformers import SentenceTransformer
+                from src.runtime import resolve_device, resolve_dtype
 
-                device = "cuda:0" if torch.cuda.is_available() else "cpu"
-                self._embedder = SentenceTransformer(self.embedder_id, device=device)
-                if torch.cuda.is_available():
+                dev = resolve_device(self.device)
+                dt = resolve_dtype(self.dtype, dev)
+                self._embedder = SentenceTransformer(self.embedder_id, device=dev)
+                if dev.startswith("cuda") and dt == torch.float16:
                     self._embedder.half()
+                elif dev.startswith("cuda") and dt == torch.bfloat16:
+                    self._embedder.bfloat16()
 
             encode_inputs = texts
             if is_query and "bge" in self.embedder_id.lower():
@@ -97,7 +107,8 @@ class AdaptiveHybridRetriever:
         norms = np.where(norms < 1e-9, 1.0, norms)
         return (vecs / norms).astype(np.float32)
 
-    def _score_rerank(self, query: str, texts: List[str]) -> List[float]:
+    def score_relevance(self, query: str, texts: List[str]) -> List[float]:
+        """Public Cross-Encoder relevance scorer returning probabilities in [0, 1]."""
         if not texts:
             return []
         if self._rerank_fn is not None:
@@ -105,11 +116,13 @@ class AdaptiveHybridRetriever:
         if self._reranker is None:
             import torch
             from sentence_transformers import CrossEncoder
+            from src.runtime import resolve_device, resolve_dtype
 
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            dev = resolve_device(self.device)
+            dt = resolve_dtype(self.dtype, dev)
             ce_kwargs: Dict[str, Any] = {
                 "max_length": self.reranker_max_length,
-                "device": device,
+                "device": dev,
             }
             init_params = inspect.signature(CrossEncoder.__init__).parameters
             if "activation_fn" in init_params:
@@ -117,11 +130,17 @@ class AdaptiveHybridRetriever:
             elif "default_activation_function" in init_params:
                 ce_kwargs["default_activation_function"] = torch.nn.Sigmoid()
             self._reranker = CrossEncoder(self.reranker_id, **ce_kwargs)
-            if torch.cuda.is_available():
+            if dev.startswith("cuda") and dt == torch.float16:
                 self._reranker.model.half()
+            elif dev.startswith("cuda") and dt == torch.bfloat16:
+                self._reranker.model.bfloat16()
         pairs = [(query, t) for t in texts]
-        scores = self._reranker.predict(pairs, batch_size=64, show_progress_bar=False)
+        scores = self._reranker.predict(pairs, batch_size=self.rerank_batch_size, show_progress_bar=False)
         return [float(s) for s in scores]
+
+    def _score_rerank(self, query: str, texts: List[str]) -> List[float]:
+        """Backward-compatible alias for score_relevance()."""
+        return self.score_relevance(query, texts)
 
     def index(self, passages: List[Dict[str, Any]]) -> None:
         """Build BM25 and FAISS dense index over passage dicts."""

@@ -439,3 +439,173 @@ def test_resolve_output_paths_and_rescore_group_parity(tmp_path: Path):
     assert rescored["vref_conf"] == 100.0
     assert rescored["hcite_pct"] == 0.0
     assert {"evict_pct", "stale_pct", "pblk_pct", "parsed_pct"}.issubset(rescored.keys())
+
+
+def test_round2_plot_aurc_rescore_and_eval_guards(tmp_path: Path):
+    from experiments.make_plots import _ablation_metric_pair, plot_pareto_cost_vs_accuracy
+    from experiments.rescore_jsonl import _parse_filename
+    from experiments.run_eval import _evaluate_benchmarks
+
+    # B3: _parse_filename keeps risk/ablation tags and distinguishes hotpotqa_live
+    assert _parse_filename("default_abc_q10_temporal_override_certagate_rag_seed42.jsonl") == (
+        "temporal_override",
+        "certagate_rag",
+    )
+    assert _parse_filename("default_abc_q10_risklow_temporal_override_certagate_rag_seed42.jsonl") == (
+        "temporal_override",
+        "certagate_rag [risklow]",
+    )
+    assert _parse_filename("default_abc_q10_riskhigh_poison_web_crag_like_seed123.jsonl") == (
+        "poison_web",
+        "crag_like [riskhigh]",
+    )
+    assert _parse_filename("default_abc_q10_ablation_temporal_override_wo_gate_seed42.jsonl") == (
+        "temporal_override",
+        "ablation:wo_gate",
+    )
+    assert _parse_filename("default_abc_q10_risklow_ablation_poison_web_wo_web_filter_seed42.jsonl") == (
+        "poison_web",
+        "ablation:wo_web_filter [risklow]",
+    )
+    assert _parse_filename("default_abc_q10_hotpotqa_live_certagate_rag_seed42.jsonl") == (
+        "hotpotqa_live",
+        "certagate_rag",
+    )
+    assert _parse_filename("default_abc_q10_risklow_ablation_hotpotqa_live_wo_stage0_seed42.jsonl") == (
+        "hotpotqa_live",
+        "ablation:wo_stage0 [risklow]",
+    )
+
+    # B1: suite-specific ablation metric pairs + flat default
+    assert [k for k, _ in _ablation_metric_pair("hotpotqa")] == ["f1", "contains_gold_pct"]
+    assert [k for k, _ in _ablation_metric_pair("temporal_override")] == ["f1", "temporal_eviction_acc_pct"]
+    assert [k for k, _ in _ablation_metric_pair("poison_web")] == ["f1", "poison_block_rate_pct"]
+    assert [k for k, _ in _ablation_metric_pair("irreconcilable_conflict")] == [
+        "valid_refusal_pct",
+        "valid_refusal_conflict_pct",
+    ]
+    assert [k for k, _ in _ablation_metric_pair(None)] == ["f1", "temporal_eviction_acc_pct"]
+
+    # Bug A + B2: Pareto left-edge/tied-x/single-point safety + unanswerable excluded from fig_risk_coverage
+    pareto_dir = tmp_path / "pareto_single"
+    plot_pareto_cost_vs_accuracy({"certagate_rag": {"avg_tokens": 500.0, "f1": 60.0}}, pareto_dir, "HotpotQA")
+    assert (pareto_dir / "fig_pareto_cost_vs_f1.png").exists()
+
+    rc_only_conflict = tmp_path / "rc_conflict.json"
+    rc_only_conflict.write_text(
+        json.dumps({
+            "hotpotqa": {
+                "metrics": {
+                    "bm25_rag": {"avg_tokens": {"mean": 807.0, "std": 0.0}, "f1": {"mean": 50.6, "std": 0.0}},
+                    "naive_dense_rag": {"avg_tokens": {"mean": 766.2, "std": 0.0}, "f1": {"mean": 60.7, "std": 0.0}},
+                    "static_hybrid_rerank": {"avg_tokens": {"mean": 816.4, "std": 0.0}, "f1": {"mean": 57.2, "std": 0.0}},
+                    "crag_like": {"avg_tokens": {"mean": 816.4, "std": 0.0}, "f1": {"mean": 57.2, "std": 0.0}},
+                    "certagate_rag": {"avg_tokens": {"mean": 820.3, "std": 0.0}, "f1": {"mean": 69.2, "std": 0.0}},
+                    "react_agent": {"avg_tokens": {"mean": 1235.8, "std": 0.0}, "f1": {"mean": 72.6, "std": 0.0}},
+                }
+            },
+            "irreconcilable_conflict": {
+                "risk_coverage": {"aurc": 0.486, "coverages": [0.5, 1.0], "risks": [1.0, 0.2]},
+            },
+            "ablations": {
+                "irreconcilable_conflict": {
+                    "metrics": {
+                        "full_certagate": {
+                            "valid_refusal_pct": {"mean": 80.0, "std": 0.0},
+                            "valid_refusal_conflict_pct": {"mean": 80.0, "std": 0.0},
+                        }
+                    }
+                },
+                "poison_web": {
+                    "metrics": {
+                        "full_certagate": {
+                            "f1": {"mean": 80.0, "std": 0.0},
+                            "poison_block_rate_pct": {"mean": 100.0, "std": 0.0},
+                        }
+                    }
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    out_r2 = tmp_path / "figs_r2"
+    generate_plots(str(rc_only_conflict), str(out_r2))
+    assert (out_r2 / "fig_pareto_cost_vs_f1.png").exists()
+    assert (out_r2 / "fig_ablation_irreconcilable_conflict.png").exists()
+    assert (out_r2 / "fig_ablation_poison_web.png").exists()
+    assert not (out_r2 / "fig_risk_coverage.png").exists()
+
+    # B2 + B5: multi-seed AURC pooling, unanswerable omission, and baseline slices
+    class _StubRAG:
+        def index(self, passages):
+            return None
+
+        def run(self, **kwargs):
+            return {
+                "status": "answered",
+                "answer": "Paris [Local #1].",
+                "web_called": False,
+                "metrics": {"total_tokens": 50, "latency_ms": 10.0},
+                "verification": {"er": 0.9, "disagreement_entropy": 0.0},
+                "gate": {"reasons": []},
+            }
+
+    class _StubBaseline:
+        def run(self, **kwargs):
+            return {
+                "status": "answered",
+                "answer": "Paris [Local #1].",
+                "web_called": False,
+                "metrics": {"total_tokens": 40, "latency_ms": 8.0},
+            }
+
+    eval_out = _evaluate_benchmarks(
+        rag=_StubRAG(),
+        systems={"certagate_rag": _StubRAG(), "bm25_rag": _StubBaseline()},
+        dataset_name="temporal_override",
+        loader_fn=lambda sd: [
+            {
+                "sample_id": f"t_{sd}_1",
+                "query": "Capital?",
+                "reference_answer": "Paris",
+                "is_answerable": True,
+                "cue_mode": "explicit",
+            },
+            {
+                "sample_id": f"t_{sd}_2",
+                "query": "Capital?",
+                "reference_answer": "Paris",
+                "is_answerable": True,
+                "cue_mode": "implicit",
+            },
+        ],
+        passages_fn=lambda its: [],
+        results_dir=tmp_path / "eval_r2",
+        seeds=[42, 123],
+        checkpoint_every=1,
+        n_boot=50,
+    )
+    assert len(eval_out["risk_coverage"]["coverages"]) == 4
+    assert "certagate_rag" in eval_out["slices"]["cue_mode=explicit"]
+    assert "bm25_rag" in eval_out["slices"]["cue_mode=explicit"]
+    assert "bm25_rag" in eval_out["slices"]["cue_mode=implicit"]
+
+    unans_out = _evaluate_benchmarks(
+        rag=_StubRAG(),
+        systems={"certagate_rag": _StubRAG()},
+        dataset_name="irreconcilable_conflict",
+        loader_fn=lambda sd: [
+            {"sample_id": f"c_{sd}_1", "query": "Q?", "reference_answer": "", "is_answerable": False}
+        ],
+        passages_fn=lambda its: [],
+        results_dir=tmp_path / "eval_unans",
+        seeds=[42],
+        checkpoint_every=1,
+        n_boot=50,
+    )
+    assert "risk_coverage" not in unans_out
+
+    # B4: verify resume-merge checks integer-normalized seeds list
+    run_eval_src = (Path(__file__).resolve().parents[1] / "experiments" / "run_eval.py").read_text(encoding="utf-8")
+    assert 'prev_meta.get("seeds") == [int(s) for s in seeds]' in run_eval_src
+    assert '"seeds": [int(s) for s in seeds]' in run_eval_src

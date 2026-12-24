@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -63,8 +63,8 @@ def plot_correct_refusal_wrong(
     ax.set_xticklabels(systems, rotation=25, ha="right", fontsize=8)
     ax.set_ylim(0, 108)
     ax.set_ylabel("Percentage of Queries (%)")
-    ax.set_title(f"{dataset_label}: Outcome Breakdown")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.13), ncol=4, fontsize=8, frameon=False)
+    ax.set_title(f"{dataset_label}: Outcome Breakdown", pad=26)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.09), ncol=4, fontsize=8, frameon=False)
     ax.grid(axis="y", alpha=0.25)
     _save_fig(fig, out_dir, stem)
 
@@ -104,19 +104,29 @@ def plot_pareto_cost_vs_accuracy(
         offsets_cycle = [
             (8, 8), (8, -14), (-8, 12), (-8, -16), (12, 0), (-12, 2), (8, 22), (-10, -24),
         ]
+        left_offsets = [
+            (10, 12), (10, -14), (10, 26), (10, -28), (12, 0),
+        ]
         right_offsets_top = [(-8, -10), (-14, -24), (-8, 8), (-14, 20)]
         right_offsets_mid = [(-8, 10), (-8, -12), (-14, 22), (-14, -24)]
+        has_x_spread = max(xs) > min(xs)
         # Sort by (x, y) and group close neighbors
         sorted_pts = sorted(points, key=lambda p: (p[1], p[2]))
         placed_idx = 0
+        left_idx = 0
         right_idx = 0
         for i, (sys_name, tx, ty) in enumerate(sorted_pts):
-            is_right_edge = tx >= max(xs) - 0.08 * x_span
-            if is_right_edge:
+            is_right_edge = has_x_spread and tx >= max(xs) - 0.08 * x_span
+            is_left_edge = has_x_spread and tx <= min(xs) + 0.08 * x_span
+            if is_right_edge and not is_left_edge:
                 pool = right_offsets_top if ty >= max(ys) - 0.08 * y_span else right_offsets_mid
                 ox, oy = pool[right_idx % len(pool)]
                 ha = "right"
                 right_idx += 1
+            elif is_left_edge:
+                ox, oy = left_offsets[left_idx % len(left_offsets)]
+                ha = "left"
+                left_idx += 1
             else:
                 ox, oy = offsets_cycle[placed_idx % len(offsets_cycle)]
                 ha = "left" if ox >= 0 else "right"
@@ -140,11 +150,33 @@ def plot_pareto_cost_vs_accuracy(
     _save_fig(fig, out_dir, "fig_pareto_cost_vs_f1")
 
 
+_ABLATION_METRICS: Dict[str, Tuple[Tuple[str, str], Tuple[str, str]]] = {
+    "hotpotqa": (("f1", "Answer F1 (%)"), ("contains_gold_pct", "Contains Gold (%)")),
+    "temporal_override": (("f1", "Answer F1 (%)"), ("temporal_eviction_acc_pct", "Temporal Eviction Acc (%)")),
+    "poison_web": (("f1", "Answer F1 (%)"), ("poison_block_rate_pct", "Poison Block Rate (%)")),
+    "irreconcilable_conflict": (
+        ("valid_refusal_pct", "Valid Refusal (%)"),
+        ("valid_refusal_conflict_pct", "Conflict Refusal (%)"),
+    ),
+}
+_DEFAULT_ABLATION_METRICS: Tuple[Tuple[str, str], Tuple[str, str]] = (
+    ("f1", "Answer F1 (%)"),
+    ("temporal_eviction_acc_pct", "Temporal Eviction Acc (%)"),
+)
+
+
+def _ablation_metric_pair(suite_name: Optional[str]) -> Tuple[Tuple[str, str], Tuple[str, str]]:
+    if suite_name and suite_name in _ABLATION_METRICS:
+        return _ABLATION_METRICS[suite_name]
+    return _DEFAULT_ABLATION_METRICS
+
+
 def plot_ablation_progression(
     ablation_map: Dict[str, Dict[str, Any]],
     out_dir: Path,
     stem: str = "fig_ablation_progression",
     title: str = "Ablation Study",
+    suite_name: Optional[str] = None,
 ) -> None:
     if not ablation_map:
         return
@@ -159,34 +191,36 @@ def plot_ablation_progression(
                     out_dir,
                     stem=f"fig_ablation_{ds_name}",
                     title=f"Leave-One-Out Ablation ({ds_name})",
+                    suite_name=ds_name,
                 )
         return
 
+    (m1_key, m1_label), (m2_key, m2_label) = _ablation_metric_pair(suite_name)
     stages = list(ablation_map.keys())
-    f1_vals = [_metric_mean_std(ablation_map[s].get("f1", 0.0)) for s in stages]
-    ev_vals = [_metric_mean_std(ablation_map[s].get("temporal_eviction_acc_pct", 0.0)) for s in stages]
-    f1_means, f1_stds = [v[0] for v in f1_vals], [v[1] for v in f1_vals]
-    ev_means, ev_stds = [v[0] for v in ev_vals], [v[1] for v in ev_vals]
+    m1_vals = [_metric_mean_std(ablation_map[s].get(m1_key, 0.0)) for s in stages]
+    m2_vals = [_metric_mean_std(ablation_map[s].get(m2_key, 0.0)) for s in stages]
+    m1_means, m1_stds = [v[0] for v in m1_vals], [v[1] for v in m1_vals]
+    m2_means, m2_stds = [v[0] for v in m2_vals], [v[1] for v in m2_vals]
 
     x = np.arange(len(stages))
     width = 0.36
     fig, ax = plt.subplots(figsize=(8.2, 4.2))
     ax.bar(
         x - width / 2,
-        f1_means,
+        m1_means,
         width,
-        yerr=f1_stds if any(s > 0 for s in f1_stds) else None,
+        yerr=m1_stds if any(s > 0 for s in m1_stds) else None,
         capsize=3,
-        label="Answer F1 (%)",
+        label=m1_label,
         color="#1f77b4",
     )
     ax.bar(
         x + width / 2,
-        ev_means,
+        m2_means,
         width,
-        yerr=ev_stds if any(s > 0 for s in ev_stds) else None,
+        yerr=m2_stds if any(s > 0 for s in m2_stds) else None,
         capsize=3,
-        label="Temporal Eviction Acc (%)",
+        label=m2_label,
         color="#ff7f0e",
     )
 
@@ -262,7 +296,7 @@ def generate_plots(summary_path: str = "results/eval_summary.json", out_dir: str
 
     rc_map = {
         ds: report[ds]["risk_coverage"]
-        for ds in ("hotpotqa", "temporal_override", "poison_web", "irreconcilable_conflict")
+        for ds in ("hotpotqa", "temporal_override", "poison_web")
         if ds in report and isinstance(report[ds], dict) and report[ds].get("risk_coverage")
     }
     if rc_map:

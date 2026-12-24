@@ -481,7 +481,7 @@ def _evaluate_benchmarks(
 ) -> Dict[str, Any]:
     seed_summaries: Dict[str, List[Dict[str, float]]] = {s: [] for s in systems}
     per_seed_utility: Dict[int, Dict[str, Dict[str, float]]] = {sd: {} for sd in seeds}
-    last_cg_recs: List[Dict[str, Any]] = []
+    all_cg_recs: List[Dict[str, Any]] = []
     slice_summaries: Dict[str, Dict[str, List[Dict[str, float]]]] = {}
     gate_reason_counts: Counter[str] = Counter()
     ckpt_ds_tag = checkpoint_tag or dataset_name
@@ -509,17 +509,17 @@ def _evaluate_benchmarks(
             summ = summarize_records(recs)
             seed_summaries[sys_name].append(summ)
             if sys_name == "certagate_rag":
-                last_cg_recs = recs
+                all_cg_recs.extend(recs)
                 for r in recs:
                     for gr in r.get("gate_reasons", []) or []:
                         gate_reason_counts[str(gr)] += 1
-                for slice_field in ("cue_mode", "conflict_mode"):
-                    vals = sorted({str(r.get(slice_field) or "") for r in recs if r.get(slice_field)})
-                    for v in vals:
-                        sub = [r for r in recs if str(r.get(slice_field) or "") == v]
-                        if sub:
-                            key = f"{slice_field}={v}"
-                            slice_summaries.setdefault(key, {}).setdefault(sys_name, []).append(summarize_records(sub))
+            for slice_field in ("cue_mode", "conflict_mode"):
+                vals = sorted({str(r.get(slice_field) or "") for r in recs if r.get(slice_field)})
+                for v in vals:
+                    sub = [r for r in recs if str(r.get(slice_field) or "") == v]
+                    if sub:
+                        key = f"{slice_field}={v}"
+                        slice_summaries.setdefault(key, {}).setdefault(sys_name, []).append(summarize_records(sub))
             per_seed_utility[seed][sys_name] = {
                 str(r["sample_id"]): float(
                     r.get("utility", (1.0 if r.get("abstained") else 0.0) if not r.get("is_answerable", True) else r.get("f1", 0.0))
@@ -588,8 +588,8 @@ def _evaluate_benchmarks(
             sl_key: {sn: aggregate_seeds(runs) for sn, runs in sys_map.items()}
             for sl_key, sys_map in slice_summaries.items()
         }
-    if last_cg_recs:
-        out["risk_coverage"] = compute_aurc(last_cg_recs)
+    if all_cg_recs and any(r.get("is_answerable", True) for r in all_cg_recs):
+        out["risk_coverage"] = compute_aurc(all_cg_recs)
     return out
 
 
@@ -873,6 +873,7 @@ def main() -> None:
             if (
                 prev_meta.get("config_hash") == cfg_digest
                 and prev_meta.get("max_queries") == int(args.max_queries)
+                and prev_meta.get("seeds") == [int(s) for s in seeds]
                 and prev_meta.get("risk_override") == args.risk_override
                 and prev_meta.get("systems") == sys_keys
                 and bool(prev_meta.get("live_web_qa", False)) == bool(args.live_web_qa)
@@ -885,7 +886,7 @@ def main() -> None:
         "config_path": str(args.config),
         "config_hash": cfg_digest,
         "max_queries": int(args.max_queries),
-        "seeds": list(seeds),
+        "seeds": [int(s) for s in seeds],
         "live_web_qa": bool(args.live_web_qa),
         "risk_override": args.risk_override,
         "systems": sys_keys,

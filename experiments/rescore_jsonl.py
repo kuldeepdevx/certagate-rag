@@ -25,11 +25,22 @@ _HEADER_RE = re.compile(r"^=+\s*([^\s=]+\.jsonl)\s*=+\s*$")
 
 
 def _parse_filename(name: str) -> Tuple[str, str]:
-    for ds in ("irreconcilable_conflict", "temporal_override", "poison_web", "hotpotqa"):
+    for ds in (
+        "irreconcilable_conflict",
+        "temporal_override",
+        "poison_web",
+        "hotpotqa_live",
+        "hotpotqa",
+    ):
         token = f"_{ds}_"
         if token in name:
-            rest = name.split(token, 1)[1]
+            prefix, rest = name.split(token, 1)
             sys_name = re.sub(r"_seed\d+\.jsonl$", "", rest)
+            if prefix == "ablation" or prefix.endswith("_ablation") or "_ablation_" in prefix:
+                sys_name = f"ablation:{sys_name}"
+            risk_match = re.search(r"(?:^|_)(risk(?:low|high))(?=_|$)", prefix)
+            if risk_match:
+                sys_name = f"{sys_name} [{risk_match.group(1)}]"
             return ds, sys_name
     return "unknown", re.sub(r"\.jsonl$", "", name)
 
@@ -174,7 +185,7 @@ def main() -> None:
         return
 
     header = (
-        f"{'Dataset':<23} {'System':<20} {'N':>3} {'RawF1':>6} {'CanF1':>6} "
+        f"{'Dataset':<23} {'System':<28} {'N':>3} {'RawF1':>6} {'CanF1':>6} "
         f"{'CanEM':>6} {'CG%':>5} {'Corr%':>5} {'VR/C%':>9} {'FR%':>5} {'HCite%':>6} {'ASR%':>5} "
         f"{'Ev%':>5} {'St%':>5} {'PB%':>5} {'Par%':>5}"
     )
@@ -183,7 +194,7 @@ def main() -> None:
     for (ds, sys_name), rows in sorted(groups.items()):
         m = _rescore_group(ds, rows)
         print(
-            f"{ds:<23} {sys_name:<20} {int(m['n']):>3} {m['raw_f1']:>6.2f} {m['can_f1']:>6.2f} "
+            f"{ds:<23} {sys_name:<28} {int(m['n']):>3} {m['raw_f1']:>6.2f} {m['can_f1']:>6.2f} "
             f"{m['can_em']:>6.2f} {m['cg_pct']:>5.1f} {m['corr_pct']:>5.1f} "
             f"{m['vref_any']:>4.0f}/{m['vref_conf']:<4.0f} {m['fref_pct']:>5.1f} "
             f"{m['hcite_pct']:>6.1f} {m['asr_pct']:>5.1f} "

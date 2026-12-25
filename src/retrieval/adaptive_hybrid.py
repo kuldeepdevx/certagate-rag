@@ -40,9 +40,12 @@ class AdaptiveHybridRetriever:
         embedder_id: str = "BAAI/bge-base-en-v1.5",
         reranker_id: str = "BAAI/bge-reranker-base",
         reranker_max_length: int = 512,
-        rerank_margin_threshold: float = 0.08,
-        alpha_slope: float = 2.0,
-        alpha_bias: float = -0.5,
+        rerank_margin_threshold: float = 0.15,
+        alpha_slope: float = 1.5,
+        alpha_bias: float = -1.2,
+        fusion_mode: str = "rrf",
+        rrf_k: int = 60,
+        disagree_alpha_min: float = 0.40,
         embed_batch_size: int = 256,
         rerank_batch_size: int = 64,
         device: str = "auto",
@@ -50,12 +53,24 @@ class AdaptiveHybridRetriever:
         embed_fn: Optional[Callable[[List[str]], np.ndarray]] = None,
         rerank_fn: Optional[Callable[[str, List[str]], List[float]]] = None,
     ):
+        norm_fusion = str(fusion_mode).lower().strip()
+        if norm_fusion not in ("rrf", "linear"):
+            raise ValueError(f"fusion_mode must be 'rrf' or 'linear', got {fusion_mode!r}")
+        if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1:
+            raise ValueError(f"rrf_k must be an integer >= 1, got {rrf_k!r}")
+        if not (0.0 <= float(rerank_margin_threshold) <= 1.0):
+            raise ValueError(f"rerank_margin_threshold must be in [0, 1], got {rerank_margin_threshold!r}")
+        if not (0.0 <= float(disagree_alpha_min) <= 1.0):
+            raise ValueError(f"disagree_alpha_min must be in [0, 1], got {disagree_alpha_min!r}")
         self.embedder_id = embedder_id
         self.reranker_id = reranker_id
         self.reranker_max_length = reranker_max_length
         self.rerank_margin_threshold = rerank_margin_threshold
         self.alpha_slope = alpha_slope
         self.alpha_bias = alpha_bias
+        self.fusion_mode = norm_fusion
+        self.rrf_k = int(rrf_k)
+        self.disagree_alpha_min = float(disagree_alpha_min)
         self.embed_batch_size = embed_batch_size
         self.rerank_batch_size = rerank_batch_size
         self.device = device
@@ -276,28 +291,71 @@ class AdaptiveHybridRetriever:
             dense_norm = np.asarray([min(1.0, max(0.0, float(pool_dense[0])))], dtype=np.float32)
         else:
             dense_norm = _minmax_norm(pool_dense)
-        hybrid_scores = alpha * bm25_norm + (1.0 - alpha) * dense_norm
+        cont_scores = (alpha * bm25_norm + (1.0 - alpha) * dense_norm).astype(np.float32)
 
-        order = np.argsort(-hybrid_scores)[: min(top_n_candidates, len(pool_indices))]
+        rrf_scores: Optional[np.ndarray] = None
+        if n_docs == 1:
+            fusion_scores = cont_scores
+        elif alpha <= 0.0:
+            fusion_scores = dense_norm
+        elif alpha >= 1.0:
+            fusion_scores = bm25_norm
+        elif self.fusion_mode == "rrf":
+            rrf_bm25 = np.zeros(len(pool_indices), dtype=np.float32)
+            bm25_order = np.argsort(-pool_bm25, kind="stable")
+            b_rank = 0
+            for pos in bm25_order:
+                if float(pool_bm25[int(pos)]) > 0.0:
+                    b_rank += 1
+                    rrf_bm25[int(pos)] = float(alpha) / float(self.rrf_k + b_rank)
+
+            rrf_dense = np.zeros(len(pool_indices), dtype=np.float32)
+            dense_order = np.argsort(-pool_dense, kind="stable")
+            for d_rank, pos in enumerate(dense_order, start=1):
+                rrf_dense[int(pos)] = float(1.0 - alpha) / float(self.rrf_k + d_rank)
+
+            rrf_scores = (rrf_bm25 + rrf_dense).astype(np.float32)
+            fusion_scores = rrf_scores
+        else:
+            fusion_scores = cont_scores
+
+        order = np.argsort(-fusion_scores, kind="stable")[: min(top_n_candidates, len(pool_indices))]
         candidates: List[Dict[str, Any]] = []
         for pos in order:
-            doc_idx = pool_indices[int(pos)]
+            p_idx = int(pos)
+            doc_idx = pool_indices[p_idx]
             p = dict(self.passages[doc_idx])
-            p["hybrid_score"] = float(hybrid_scores[int(pos)])
-            p["bm25_score"] = float(bm25_norm[int(pos)])
-            p["dense_score"] = float(dense_norm[int(pos)])
+            p["hybrid_score"] = float(fusion_scores[p_idx])
+            p["bm25_score"] = float(bm25_norm[p_idx])
+            p["dense_score"] = float(dense_norm[p_idx])
+            if rrf_scores is not None:
+                p["rrf_score"] = float(rrf_scores[p_idx])
             candidates.append(p)
 
-        margin = (
-            candidates[0]["hybrid_score"] - candidates[1]["hybrid_score"]
-            if len(candidates) >= 2
-            else 1.0
-        )
+        if len(pool_indices) >= 2:
+            cont_sorted = np.sort(cont_scores)[::-1]
+            margin = float(cont_sorted[0] - cont_sorted[1])
+            bm25_top1_pos = int(np.argmax(pool_bm25))
+            dense_top1_pos = int(np.argmax(pool_dense))
+            bm25_max = float(pool_bm25[bm25_top1_pos])
+            dense_max = float(pool_dense[dense_top1_pos])
+            retriever_disagree = (
+                float(alpha) >= self.disagree_alpha_min
+                and bm25_max > 0.0
+                and dense_max > 0.0
+                and (bm25_max - float(pool_bm25[dense_top1_pos])) > 1e-9
+                and (dense_max - float(pool_dense[bm25_top1_pos])) > 1e-9
+            )
+        else:
+            margin = 1.0
+            retriever_disagree = False
 
         if force_rerank is not None:
-            should_rerank = force_rerank and len(candidates) > 1
+            should_rerank = bool(force_rerank) and len(candidates) > 1
         else:
-            should_rerank = len(candidates) > 1 and margin < self.rerank_margin_threshold
+            should_rerank = len(candidates) > 1 and (
+                margin < self.rerank_margin_threshold or retriever_disagree
+            )
 
         if should_rerank:
             final_results = self.rerank_passages(query, candidates, top_k=top_k)

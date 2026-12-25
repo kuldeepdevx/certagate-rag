@@ -203,7 +203,7 @@ def _evaluate_beir_suite(
     out: Dict[str, Any] = {}
     for ds_name in ["scifact", "fiqa", "trec-covid"]:
         seed_runs: Dict[str, List[Dict[str, float]]] = {
-            "bm25": [], "dense": [], "static_hybrid": [], "certagate_stage0": []
+            "bm25": [], "dense": [], "dense_rerank": [], "static_hybrid": [], "certagate_stage0": []
         }
         # Index static BEIR corpus ONCE per dataset (identical embeddings across seeds)
         t_load = time.perf_counter()
@@ -220,6 +220,7 @@ def _evaluate_beir_suite(
             modes = {
                 "bm25": (1.0, False),
                 "dense": (0.0, False),
+                "dense_rerank": (0.0, True),
                 "static_hybrid": (0.5, True),
                 "certagate_stage0": (None, None),
             }
@@ -230,7 +231,7 @@ def _evaluate_beir_suite(
                 for q in beir["queries"]:
                     qid = q["query_id"]
                     res = rag.retriever.retrieve(
-                        q["query"], top_k=10, top_n_candidates=20,
+                        q["query"], top_k=10, top_n_candidates=int(rag.default_top_n),
                         alpha_override=alpha_ov, force_rerank=force_rr,
                     )
                     ranked_ids = [d["doc_id"] for d in res["results"]]

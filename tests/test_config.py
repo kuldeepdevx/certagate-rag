@@ -83,3 +83,28 @@ def test_validate_config_rejects_bad_invariants():
     bad_w["web_filter"]["weights"]["authority"] = 0.90
     with pytest.raises(ValueError):
         validate_config(bad_w)
+
+    bad_fusion = load_config(REPO_ROOT / "configs" / "default.yaml")
+    bad_fusion["retrieval"]["fusion_mode"] = "invalid"
+    with pytest.raises(ValueError):
+        validate_config(bad_fusion)
+
+    bad_rrf_k = load_config(REPO_ROOT / "configs" / "default.yaml")
+    bad_rrf_k["retrieval"]["rrf_k"] = 0
+    with pytest.raises(ValueError):
+        validate_config(bad_rrf_k)
+
+    bad_rrf_float = load_config(REPO_ROOT / "configs" / "default.yaml")
+    bad_rrf_float["retrieval"]["rrf_k"] = 60.5
+    with pytest.raises(ValueError):
+        validate_config(bad_rrf_float)
+
+    bad_disagree = load_config(REPO_ROOT / "configs" / "default.yaml")
+    bad_disagree["retrieval"]["disagree_alpha_min"] = 1.5
+    with pytest.raises(ValueError):
+        validate_config(bad_disagree)
+
+    bad_margin = load_config(REPO_ROOT / "configs" / "default.yaml")
+    bad_margin["retrieval"]["rerank_margin_threshold"] = -0.1
+    with pytest.raises(ValueError):
+        validate_config(bad_margin)

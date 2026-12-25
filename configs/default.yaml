@@ -37,11 +37,14 @@ models:
   nli_batch_size: 32
 
 retrieval:
-  top_n_candidates: 20
+  top_n_candidates: 40
   top_k: 5
-  rerank_margin_threshold: 0.08
-  alpha_slope: 2.0
-  alpha_bias: -0.5
+  rerank_margin_threshold: 0.15
+  alpha_slope: 1.5
+  alpha_bias: -1.2
+  fusion_mode: "rrf"
+  rrf_k: 60
+  disagree_alpha_min: 0.40
 
 gates:
   coverage_threshold: 0.45

@@ -11,6 +11,7 @@ import yaml
 _VALID_DEVICES = frozenset({"auto", "cuda", "mps", "cpu"})
 _VALID_DTYPES = frozenset({"auto", "bf16", "fp16", "fp32"})
 _VALID_QUANTS = frozenset({"auto", "4bit", "8bit", "none"})
+_VALID_FUSION_MODES = frozenset({"rrf", "linear"})
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -57,6 +58,7 @@ def _load_yaml_recursive(path: Path, seen: Set[Path]) -> Dict[str, Any]:
 def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Validate critical numerical and runtime invariants on merged configuration."""
     g_cfg = cfg.get("gates", {})
+    r_cfg = cfg.get("retrieval", {})
     w_cfg = cfg.get("web_filter", {})
     v_cfg = cfg.get("verification", {})
     rt_cfg = cfg.get("runtime", {})
@@ -89,6 +91,22 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         w_sum = sum(float(v) for v in weights.values())
         if abs(w_sum - 1.0) > 1e-6:
             raise ValueError(f"web_filter.weights must sum to 1.0, got {w_sum:.6f}")
+
+    if r_cfg:
+        f_mode = str(r_cfg.get("fusion_mode", "rrf")).lower().strip()
+        if f_mode not in _VALID_FUSION_MODES:
+            raise ValueError(
+                f"retrieval.fusion_mode must be one of {sorted(_VALID_FUSION_MODES)}, got {f_mode!r}"
+            )
+        raw_rrf_k = r_cfg.get("rrf_k", 60)
+        if isinstance(raw_rrf_k, bool) or not isinstance(raw_rrf_k, int) or raw_rrf_k < 1:
+            raise ValueError(f"retrieval.rrf_k must be an integer >= 1, got {raw_rrf_k!r}")
+        margin_t = float(r_cfg.get("rerank_margin_threshold", 0.15))
+        if not (0.0 <= margin_t <= 1.0):
+            raise ValueError(f"retrieval.rerank_margin_threshold must be in [0, 1], got {margin_t}")
+        disagree_a = float(r_cfg.get("disagree_alpha_min", 0.40))
+        if not (0.0 <= disagree_a <= 1.0):
+            raise ValueError(f"retrieval.disagree_alpha_min must be in [0, 1], got {disagree_a}")
 
     if rt_cfg:
         dev = str(rt_cfg.get("device", "auto")).lower()
